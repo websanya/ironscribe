@@ -1350,7 +1350,7 @@ export function createWorld(canvas, { calm = false, story = "Ironscribe" } = {})
     for (const mesh of wing.children) {
       const p = mesh.geometry.attributes.position;
       for (let i = 0; i < p.count; i++) p.setZ(i, p.getZ(i) + (p.getX(i) / 12) ** 2 * 1.6);
-      mesh.geometry.computeVertexNormals();
+      if (mesh.material === materials.skin) mesh.geometry.computeVertexNormals();
       mesh.castShadow = false; // the shadows are not redrawn for every beat
     }
     wing.position.set(s * 11, -1, -3.6);
