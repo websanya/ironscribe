@@ -138,8 +138,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Check JavaScript syntax and forbid innerHTML
+        shell: bash
         run: |
-          for f in site/*.js; do
+          shopt -s nullglob
+          files=(site/*.js site/*.mjs)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No site/*.js or site/*.mjs files found"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
             node --check "$f"
           done
           if grep -rn "innerHTML" site/; then
