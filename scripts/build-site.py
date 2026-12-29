@@ -26,8 +26,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.18.0"
-RELEASE_DATE = "2026-12-26"
+VERSION = "0.19.0"
+RELEASE_DATE = "2026-12-29"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
 PERSON_ID = "https://websanya.ru/#/schema/person/d2396e7429f1981ab0b746873ae3a117"
@@ -200,7 +200,7 @@ CONTENT = {
             ),
             (
                 "What does it cost?",
-                "Ironscribe is free and open source. You cover hosting and any fees your model provider charges.",
+                "Ironscribe is open source. Hosting and model usage have their own costs. Operators can accept voluntary Telegram Stars tips in private chats. Evening and Saga need credits only if the operator also enables adventure sales.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION} by Alexander Goncharov (websanya). Dual-licensed MIT / Apache-2.0.",
@@ -365,7 +365,7 @@ CONTENT = {
             ),
             (
                 "Сколько это стоит?",
-                "Бот бесплатный, исходный код открыт. Расходы зависят от хостинга и тарифов провайдера модели.",
+                "Исходный код открыт. Расходы зависят от хостинга и тарифов провайдера модели. В личке можно оставить добровольные чаевые звездами. Кредиты для «Вечера» и «Саги» нужны только при включенной продаже приключений.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION}, автор Александр Гончаров (websanya). Двойная лицензия MIT / Apache-2.0.",
@@ -797,7 +797,7 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - Test chats marked via `TEST_CHAT_IDS` (or `--test-chat-ids`) are flagged `is_test` and excluded from `organic_*` business stats.
 - `/start` and `/new_oneshot` offer instant starter buttons that launch a ready-made oneshot with no generation wait; pressing one while a campaign is active redirects to the current scene instead of starting a duplicate.
 - In groups, a non-member who replies to an active turn or taps a scene button receives a join card queued for `/cleanup` (45s per-chat cooldown), and paused members see a `/resume` hint.
-- Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
+- Optional Telegram Stars are disabled by default. Operators can enable private tips through `/donate` with or without selling adventure credits through `/buy`. Payment support and private operator refunds remain available. Private-DM `/byok` is separately disabled by default.
 - Telegram Group Privacy stays enabled; players act by replying directly to scenes in groups (or in DMs) and see stakes before rolling, or tap a preset scene button for an instant roll. Paused members never stall the turn.
 
 ### Non-goals in v{VERSION}

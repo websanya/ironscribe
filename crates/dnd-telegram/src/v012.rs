@@ -45,7 +45,22 @@ pub struct MonetizationConfig {
     pub byok_cipher: Option<Arc<KeyCipher>>,
     pub free_weekly_generated_oneshots: u32,
     pub global_daily_budget_usd_micros: i64,
-    pub admin_owner_chat_id: Option<i64>,
+    pub bot_owner_user_id: Option<i64>,
+    pub stars_support_username: Option<String>,
+    pub stars_tips_only: bool,
+}
+
+impl MonetizationConfig {
+    #[must_use]
+    pub fn purchases_enabled(&self) -> bool {
+        self.stars_payments_enabled && !self.stars_tips_only
+    }
+
+    pub(crate) fn allows_product(&self, id: &str) -> bool {
+        self.stars_payments_enabled
+            && (id.starts_with("tip_") || self.purchases_enabled())
+            && find_stars_product(id).is_some()
+    }
 }
 
 /// Telegram Stars (`XTR`) product catalog entry.
@@ -108,17 +123,26 @@ pub fn find_stars_product(id: &str) -> Option<StarsProduct> {
     STARS_CATALOG.iter().copied().find(|p| p.id == id)
 }
 
-pub const PAYSUPPORT_TEXT: &str = concat!(
-    "<b>Поддержка по оплате Telegram Stars</b>\n\n",
-    "Если звезды списались, но кредит на приключение не появился, или произошел сбой: ",
-    "пришлите идентификатор платежа (charge_id) администратору бота или откройте issue в репозитории проекта.\n",
-    "Кредиты и добровольные чаевые возвращаются при технических ошибках на стороне бота через refundStarPayment.",
-);
+#[must_use]
+pub fn valid_support_username(s: &str) -> bool {
+    (5..=32).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(crate) fn paysupport_text(username: Option<&str>) -> String {
+    let contact = username
+        .filter(|name| valid_support_username(name))
+        .map_or_else(|| "оператору бота".to_owned(), |name| format!("@{name}"));
+    format!(
+        "По вопросам оплаты и возврата напишите {contact} в личку. Укажите дату и сумму. Не публикуйте данные платежа в чате или на GitHub. Служба поддержки Telegram не обрабатывает запросы по этим платежам."
+    )
+}
 
 pub const TERMS_TEXT: &str = concat!(
     "<b>Условия использования Ironscribe</b>\n\n",
     "1. Бесплатный стартовый ваншот доступен всегда без оплаты.\n",
-    "2. Telegram Stars (XTR) используются только для добровольной поддержки и опциональных длинных форматов.\n",
+    "2. Telegram Stars (XTR) можно отправить как разовые чаевые без игровых преимуществ. Если включена покупка приключений, кредит получает текущий чат. По вопросам возврата откройте /paysupport.\n",
     "3. Ключи /byok шифруются алгоритмом XChaCha20-Poly1305 и никогда не пишутся в логи.\n",
     "4. Вы всегда можете выгрузить историю партии командой /export.",
 );
@@ -815,17 +839,17 @@ pub fn parse_stars_payload(payload: &str) -> Option<(&str, i64, i64)> {
 }
 
 fn valid_stars_precheckout(
-    enabled: bool,
+    settings: &MonetizationConfig,
     currency: &str,
     amount: u32,
     payload: &str,
     payer: u64,
 ) -> bool {
-    enabled
-        && currency == "XTR"
+    currency == "XTR"
         && parse_stars_payload(payload).is_some_and(|(pid, chat_id, uid)| {
             (chat_id < 0 && matches!(pid, "evening_1" | "evening_5" | "saga_1")
                 || i64::try_from(payer).ok() == Some(uid))
+                && settings.allows_product(pid)
                 && stars_invoice_allowed(chat_id, uid, pid)
                 && find_stars_product(pid).is_some_and(|p| p.amount_xtr == amount)
         })
@@ -835,10 +859,10 @@ fn valid_stars_precheckout(
 pub async fn handle_pre_checkout_query_impl(
     bot: TgBot,
     q: PreCheckoutQuery,
-    stars_enabled: bool,
+    settings: &MonetizationConfig,
 ) -> ResponseResult<()> {
     let valid = valid_stars_precheckout(
-        stars_enabled,
+        settings,
         &q.currency,
         q.total_amount,
         &q.invoice_payload,
@@ -856,6 +880,102 @@ pub async fn handle_pre_checkout_query_impl(
     Ok(())
 }
 
+fn history_payment(item: &serde_json::Value) -> Option<StarPaymentRecord> {
+    let source = &item["source"];
+    if source["type"] != "user"
+        || source["transaction_type"] != "invoice_payment"
+        || !source["subscription_period"].is_null()
+        || source["user"]["is_bot"] == true
+        || item["nanostar_amount"].as_u64().unwrap_or_default() != 0
+    {
+        return None;
+    }
+    let payload = source["invoice_payload"].as_str()?;
+    let (product, chat, issuer) = parse_stars_payload(payload)?;
+    let user = source["user"]["id"].as_i64()?;
+    let amount = u32::try_from(item["amount"].as_u64()?).ok()?;
+    if user <= 0
+        || issuer <= 0
+        || chat == 0
+        || (chat > 0 && user != issuer)
+        || !stars_invoice_allowed(chat, issuer, product)
+        || find_stars_product(product)?.amount_xtr != amount
+    {
+        return None;
+    }
+    Some(StarPaymentRecord {
+        telegram_payment_charge_id: item["id"].as_str().filter(|s| !s.is_empty())?.to_owned(),
+        user_id: user,
+        chat_id: chat,
+        product_kind: product.to_owned(),
+        amount_xtr: i32::try_from(amount).ok()?,
+        payload: payload.to_owned(),
+        refunded: false,
+        created_at_ms: item["date"].as_u64()?.checked_mul(1000)?,
+    })
+}
+
+// Repeat the scan to recover missed updates and refunds. The storage transaction
+// awards credits only on the first insert for a Telegram charge.
+async fn reconcile_page(bot: &TgBot, storage: &Arc<dyn Storage>, offset: u32) -> Result<u32, ()> {
+    #[derive(serde::Deserialize)]
+    struct History {
+        transactions: Vec<serde_json::Value>,
+    }
+    let history = bot
+        .inner()
+        .raw()
+        .call::<_, History>(
+            "getStarTransactions",
+            &serde_json::json!({"offset":offset,"limit":100}),
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .map_err(|_| ())?;
+    for item in &history.transactions {
+        if item["receiver"]["type"] == "user" {
+            if let Some(charge) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                storage
+                    .mark_star_payment_refunded(charge)
+                    .await
+                    .map_err(|_| ())?;
+            }
+        } else if let Some(payment) = history_payment(item) {
+            storage
+                .record_star_payment_idempotent(&payment)
+                .await
+                .map_err(|_| ())?;
+        }
+    }
+    Ok(if history.transactions.len() == 100 {
+        offset.saturating_add(100)
+    } else {
+        0
+    })
+}
+
+pub(crate) async fn reconcile_stars(
+    bot: TgBot,
+    storage: Arc<dyn Storage>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    use std::time::Duration;
+    let mut offset = 0;
+    loop {
+        let delay = if let Ok(next) = reconcile_page(&bot, &storage, offset).await {
+            offset = next;
+            if next == 0 { 300 } else { 5 }
+        } else {
+            tracing::warn!("Stars history unavailable, retrying in one minute");
+            60
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_secs(delay)) => {}
+        }
+    }
+}
+
 /// Handle `successful_payment` idempotently using `telegram_payment_charge_id` as PK.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_successful_payment_impl(
@@ -871,20 +991,13 @@ pub async fn handle_successful_payment_impl(
     let Some((product_id, target_chat_id, payer_uid)) =
         parse_stars_payload(&payment.invoice_payload)
     else {
-        tracing::error!(
-            charge_id = %payment.telegram_payment_charge_id.0,
-            payload = %payment.invoice_payload,
-            "received successful_payment with unparseable payload"
-        );
+        tracing::error!("received successful_payment with unparseable payload");
         let target = ChatTarget::from_message(msg);
         let _ = send_plain(
             bot,
             metrics,
             target,
-            &format!(
-                "Оплата получена, но возникла ошибка обработки (charge_id: {}). Обратитесь в /paysupport.",
-                payment.telegram_payment_charge_id.0
-            ),
+            "Оплата получена, но произошла ошибка. Обратитесь к оператору через /paysupport.",
         )
         .await;
         return Ok(());
@@ -893,7 +1006,7 @@ pub async fn handle_successful_payment_impl(
         || find_stars_product(product_id).is_none_or(|p| p.amount_xtr != payment.total_amount)
     {
         tracing::error!(
-            charge_id = %payment.telegram_payment_charge_id.0,
+
             product_id,
             currency = %payment.currency,
             total = payment.total_amount,
@@ -904,10 +1017,7 @@ pub async fn handle_successful_payment_impl(
             bot,
             metrics,
             target,
-            &format!(
-                "Сумма или пакет оплаты не совпали с каталогом (charge_id: {}). Обратитесь в /paysupport для возврата.",
-                payment.telegram_payment_charge_id.0
-            ),
+            "Оплата получена, но произошла ошибка. Обратитесь к оператору через /paysupport.",
         )
         .await;
         return Ok(());
@@ -946,25 +1056,31 @@ pub async fn handle_successful_payment_impl(
             let _ = send_text_html(bot, metrics, target, &body, None).await;
         }
         Ok(false) => {}
-        Err(err) => {
-            tracing::error!(
-                error = %err,
-                charge_id = %rec.telegram_payment_charge_id,
-                "failed to persist star payment"
-            );
+        Err(_) => {
+            tracing::error!("failed to persist star payment");
             let _ = send_plain(
                 bot,
                 metrics,
                 target,
-                &format!(
-                    "Платеж прошел в Telegram, но база временно недоступна (charge_id: {}). Напишите в /paysupport, чтобы мы проверили начисление.",
-                    rec.telegram_payment_charge_id
-                ),
+                "Оплата получена, но произошла ошибка. Обратитесь к оператору через /paysupport.",
             )
             .await;
         }
     }
     Ok(())
+}
+
+fn refund_authorized(msg: &Message, owner: Option<i64>) -> bool {
+    msg.chat.is_private()
+        && msg.chat.id.0 > 0
+        && owner == Some(msg.chat.id.0)
+        && msg
+            .from
+            .as_ref()
+            .is_some_and(|user| !user.is_bot && i64::try_from(user.id.0).ok() == owner)
+        && msg.forward_origin().is_none()
+        && msg.sender_chat.is_none()
+        && msg.via_bot.is_none()
 }
 
 /// Admin-only `/refund <user_id> <charge_id>`.
@@ -973,11 +1089,11 @@ pub async fn handle_refund_command(
     metrics: &Metrics,
     storage: &Arc<dyn Storage>,
     target: ChatTarget,
-    caller_chat_id: i64,
-    admin_owner_chat_id: Option<i64>,
+    msg: &Message,
+    owner: Option<i64>,
     raw_args: &str,
 ) -> ResponseResult<()> {
-    if admin_owner_chat_id != Some(caller_chat_id) {
+    if !refund_authorized(msg, owner) {
         let _ = send_plain(
             bot,
             metrics,
@@ -1010,23 +1126,28 @@ pub async fn handle_refund_command(
         .send()
         .await
     {
-        Ok(_) => match storage.mark_star_payment_refunded(charge_id).await {
-            Ok(()) => {
+        Ok(_) => {
+            if storage.mark_star_payment_refunded(charge_id).await.is_ok() {
                 let _ = send_plain(bot, metrics, target, "Возврат Telegram Stars выполнен.").await;
-            }
-            Err(err) => {
-                tracing::error!(error = %err, charge_id, "refund succeeded in Telegram but DB update failed");
+            } else {
+                tracing::error!("refund succeeded in Telegram but DB update failed");
                 let _ = send_plain(
                     bot,
                     metrics,
                     target,
-                    &format!("Возврат в Telegram выполнен, но ошибка обновления БД: {err}"),
+                    "Telegram вернул звезды. Не удалось обновить запись в базе.",
                 )
                 .await;
             }
-        },
-        Err(err) => {
-            let _ = send_plain(bot, metrics, target, &format!("Ошибка возврата: {err}")).await;
+        }
+        Err(_) => {
+            let _ = send_plain(
+                bot,
+                metrics,
+                target,
+                "Telegram не подтвердил возврат. Сверьте операцию с историей платежей.",
+            )
+            .await;
         }
     }
     Ok(())
@@ -1257,7 +1378,7 @@ pub async fn handle_byok_command(
 
 /// Read-only quota check before launching a generated adventure.
 /// Does NOT consume a paid credit (consumption happens only after `start_oneshot_with_length` succeeds).
-/// Disabled (`Ok(())`) when `free_weekly_generated_oneshots == 0` AND `!stars_payments_enabled`.
+/// Disabled (`Ok(())`) when `free_weekly_generated_oneshots == 0` AND `!purchases_enabled()`.
 pub async fn check_generation_quota(
     storage: &Arc<dyn Storage>,
     monetization: &MonetizationConfig,
@@ -1266,7 +1387,7 @@ pub async fn check_generation_quota(
     now_ms: u64,
 ) -> Result<(), String> {
     if matches!(campaign_mode, CampaignMode::Evening | CampaignMode::Saga)
-        && monetization.stars_payments_enabled
+        && monetization.purchases_enabled()
     {
         let ent = storage.get_chat_entitlements(chat_id).await.map_err(|_| {
             "Не удалось проверить баланс кредитов. Попробуйте чуть позже.".to_owned()
@@ -1314,7 +1435,89 @@ mod tests {
     }
 
     #[test]
+    fn only_a_direct_message_from_the_refund_operator_is_authorized() {
+        let mut raw = serde_json::json!({
+            "message_id": 1, "date": 1_767_225_600, "text": "/refund",
+            "chat": {"id": 42, "type":"private", "first_name":"Operator"},
+            "from": {"id": 42, "is_bot":false, "first_name":"Operator"}
+        });
+        let parse =
+            |value: &serde_json::Value| serde_json::from_value::<Message>(value.clone()).unwrap();
+        assert!(refund_authorized(&parse(&raw), Some(42)));
+        assert!(!refund_authorized(&parse(&raw), None));
+        assert!(!refund_authorized(&parse(&raw), Some(43)));
+        raw["forward_origin"] =
+            serde_json::json!({"type":"user","date":1_767_225_500,"sender_user":raw["from"]});
+        assert!(!refund_authorized(&parse(&raw), Some(42)));
+        raw.as_object_mut().unwrap().remove("forward_origin");
+        raw["chat"] = serde_json::json!({"id":-100_123, "type":"supergroup", "title":"Alerts"});
+        assert!(!refund_authorized(&parse(&raw), Some(-100_123)));
+        assert!(!refund_authorized(&parse(&raw), Some(42)));
+        assert!(valid_support_username("help_desk"));
+        assert!(!valid_support_username("user/redirect"));
+        assert!(!valid_support_username("@help_desk"));
+    }
+
+    #[test]
+    fn history_matches_private_tips_and_actual_group_payers() {
+        let mut row = serde_json::json!({
+            "id":"charge", "date":10, "amount":50,
+            "source":{"type":"user","transaction_type":"invoice_payment","user":{"id":42},
+                "invoice_payload":"v1:tip_50:42:42"}
+        });
+        let Some(tip) = history_payment(&row) else {
+            panic!("expected tip")
+        };
+        assert_eq!(
+            (tip.user_id, tip.chat_id, tip.created_at_ms),
+            (42, 42, 10_000)
+        );
+        row["source"]["user"]["id"] = 43.into();
+        assert!(history_payment(&row).is_none());
+        row["source"]["invoice_payload"] = "v1:evening_1:-100:42".into();
+        assert!(history_payment(&row).is_none());
+        row["amount"] = 25.into();
+        let Some(paid) = history_payment(&row) else {
+            panic!("expected purchase")
+        };
+        assert_eq!((paid.user_id, paid.chat_id), (43, -100));
+        row["source"]["transaction_type"] = "gift_purchase".into();
+        assert!(history_payment(&row).is_none());
+    }
+
+    #[test]
+    fn tips_only_rejects_old_adventure_invoices() {
+        let full = MonetizationConfig {
+            stars_payments_enabled: true,
+            ..Default::default()
+        };
+        let tips_only = MonetizationConfig {
+            stars_tips_only: true,
+            ..full.clone()
+        };
+        assert!(!tips_only.purchases_enabled());
+        assert!(valid_stars_precheckout(
+            &tips_only,
+            "XTR",
+            50,
+            "v1:tip_50:42:42",
+            42
+        ));
+        assert!(!valid_stars_precheckout(
+            &tips_only,
+            "XTR",
+            25,
+            "v1:evening_1:-100123:42",
+            42
+        ));
+    }
+
+    #[test]
     fn support_and_purchase_are_separate_and_precheckout_checks_payer() {
+        let full = MonetizationConfig {
+            stars_payments_enabled: true,
+            ..Default::default()
+        };
         let tips = stars_donate_keyboard();
         let purchases = stars_purchase_keyboard();
         let tip_data = format!("{:?}", tips.inline_keyboard);
@@ -1330,70 +1533,70 @@ mod tests {
         assert!(purchase_data.contains("evening_1"));
         assert!(purchase_data.contains("saga_1"));
         assert!(valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             25,
             "v1:evening_1:-100123:42",
             42
         ));
         assert!(!valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             50,
             "v1:tip_50:-100123:42",
             42
         ));
         assert!(valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             50,
             "v1:tip_50:42:42",
             42
         ));
         assert!(valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             25,
             "v1:evening_1:-100123:42",
             43
         ));
         assert!(valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             100,
             "v1:evening_5:-100123:42",
             43
         ));
         assert!(valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             75,
             "v1:saga_1:-100123:42",
             43
         ));
         assert!(!valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             25,
             "v1:evening_1:42:42",
             43
         ));
         assert!(!valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             50,
             "v1:tip_50:42:42",
             43
         ));
         assert!(!valid_stars_precheckout(
-            false,
+            &MonetizationConfig::default(),
             "XTR",
             25,
             "v1:evening_1:-100123:42",
             42
         ));
         assert!(!valid_stars_precheckout(
-            true,
+            &full,
             "XTR",
             50,
             "v1:evening_1:-100123:42",
