@@ -2,7 +2,7 @@
 
 An AI Dungeon Master runs the story in Russian, and code rolls the dice. Everyone takes a turn when they have time.
 
-Version 0.19.0, released 2026-12-29. Source repository at https://github.com/websanya/ironscribe.
+Version 0.19.1, released 2026-12-29. Source repository at https://github.com/websanya/ironscribe.
 
 ## Talk all you like. The bot waits.
 
@@ -63,7 +63,7 @@ You can't upload a character sheet in Telegram. Send /join to pick a fighter, ro
 
 ### What does it cost?
 
-Ironscribe is open source. Hosting and model usage have their own costs. Operators can accept voluntary Telegram Stars tips in private chats. Evening and Saga need credits only if the operator also enables adventure sales.
+Ironscribe is open source. Hosting and model usage have their own costs. Operators can accept tips of 10, 25, 50, 100 or 250 Telegram Stars in private chats. Tips go to the bot balance. Evening and Saga need credits only if the operator also enables adventure sales.
 
 ### Contributors
 

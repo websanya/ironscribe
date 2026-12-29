@@ -1746,7 +1746,7 @@ async fn send_support_menu(
 ) -> ResponseResult<()> {
     let enabled = ctx.monetization.stars_payments_enabled;
     let text = if enabled {
-        "<b>Поддержать мастера</b>\n\nРазовые чаевые не дают игровых преимуществ. Прочитайте /terms. Нажимая на сумму, вы принимаете условия. Оплату нужно отдельно подтвердить в Telegram."
+        "<b>Поддержать мастера</b>\n\nРазовые чаевые поступают на баланс бота и не дают игровых преимуществ. Прочитайте /terms. Нажимая на сумму, вы принимаете условия. Оплату нужно отдельно подтвердить в Telegram."
     } else {
         "Поддержка сейчас недоступна."
     };
@@ -3424,7 +3424,13 @@ async fn handle_v012_callback(
                         .await;
                 let prev_unfinished =
                     unfinished_paused_campaign_party(&bg_ctx.coordinator.storage, chat_id).await;
-                let res = Box::pin(bg_ctx.coordinator.start_oneshot_with_length_and_tone(
+                let billing = if bg_ctx.monetization.purchases_enabled()
+                    && c_mode != dnd_domain::model::CampaignMode::Oneshot {
+                    dnd_storage::AdventureBilling::SpendCredit
+                } else {
+                    dnd_storage::AdventureBilling::Free
+                };
+                let res = Box::pin(bg_ctx.coordinator.start_oneshot_with_billing(
                     chat_id,
                     thread_id,
                     user,
@@ -3434,6 +3440,7 @@ async fn handle_v012_callback(
                     },
                     c_mode,
                     tone,
+                    billing,
                     now_ms(),
                 ))
                 .await;
@@ -3460,25 +3467,6 @@ async fn handle_v012_callback(
                             dnd_telemetry::InputSourceLabel::Callback,
                             dnd_telemetry::PlayEventLabel::CampaignStarted,
                         );
-                        if bg_ctx.monetization.purchases_enabled()
-                            && matches!(
-                                c_mode,
-                                dnd_domain::model::CampaignMode::Evening
-                                    | dnd_domain::model::CampaignMode::Saga
-                            )
-                            && !bg_ctx
-                                .coordinator
-                                .storage
-                                .consume_chat_credit(chat_id, c_mode)
-                                .await
-                                .unwrap_or(false)
-                        {
-                            tracing::warn!(
-                                chat_id,
-                                mode = ?c_mode,
-                                "campaign created but credit deduction returned false"
-                            );
-                        }
                         let _ = send_started_oneshot(
                             &bg_bot,
                             target,
@@ -3489,6 +3477,10 @@ async fn handle_v012_callback(
                             now_ms(),
                         )
                         .await;
+                    }
+                    Err(EngineError::Storage(dnd_storage::StorageError::CreditUnavailable)) => {
+                        let _ = send_plain(&bg_bot, &bg_ctx.metrics, target,
+                            "Кредит больше недоступен. Приключение не началось. Проверить покупки можно через /paysupport.").await;
                     }
                     Err(EngineError::ActiveOneshot { campaign, window }) => {
                         let _ = send_active_oneshot(

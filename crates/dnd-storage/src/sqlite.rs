@@ -291,6 +291,57 @@ fn fts_match_query(query: &str) -> String {
         .join(" ")
 }
 
+async fn spend_credit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    chat_id: i64,
+    mode: CampaignMode,
+) -> Result<bool> {
+    let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
+    let query = match mode {
+        CampaignMode::Oneshot => return Ok(true),
+        CampaignMode::Evening => {
+            "UPDATE chat_entitlements
+                    SET evening_credits = evening_credits - 1, updated_at_ms = ?2
+                  WHERE chat_id = ?1 AND evening_credits > 0"
+        }
+        CampaignMode::Saga => {
+            "UPDATE chat_entitlements
+                    SET saga_credits = saga_credits - 1, updated_at_ms = ?2
+                  WHERE chat_id = ?1 AND saga_credits > 0"
+        }
+    };
+    // Spend the oldest unrefunded purchase for this mode, in the same transaction as the balance.
+    let charge: Option<String> = sqlx::query_scalar(
+        "SELECT telegram_payment_charge_id FROM star_payments
+             WHERE chat_id = ?1 AND credits_remaining > 0 AND NOT refunded
+               AND (product_kind = 'saga_1') = ?2
+             ORDER BY created_at_ms, telegram_payment_charge_id LIMIT 1",
+    )
+    .bind(chat_id)
+    .bind(mode == CampaignMode::Saga)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(charge) = charge else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE star_payments SET credits_remaining = credits_remaining - 1
+                     WHERE telegram_payment_charge_id = ?1",
+    )
+    .bind(charge)
+    .execute(&mut **tx)
+    .await?;
+    let res = sqlx::query(query)
+        .bind(chat_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    if res.rows_affected() != 1 {
+        return Err(StorageError::CreditMismatch);
+    }
+    Ok(true)
+}
+
 #[async_trait]
 impl Storage for SqliteStorage {
     async fn migrate(&self) -> Result<()> {
@@ -407,6 +458,7 @@ impl Storage for SqliteStorage {
         scenario: &dnd_domain::scenario::ScenarioGraph,
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
+        billing: crate::AdventureBilling,
     ) -> Result<()> {
         validate_create_oneshot(campaign, hero, window, previous, replaced)?;
         let mut window_open = window.clone();
@@ -425,6 +477,17 @@ impl Storage for SqliteStorage {
             != previous.map(|p| (p.id.0.as_str(), p.version))
         {
             return Err(StorageError::OneshotChanged);
+        }
+
+        if billing == crate::AdventureBilling::SpendCredit
+            && !spend_credit(
+                &mut tx,
+                campaign.telegram_chat_id,
+                campaign.settings.campaign_mode,
+            )
+            .await?
+        {
+            return Err(StorageError::CreditUnavailable);
         }
 
         if let Some(old) = replaced {
@@ -2797,31 +2860,41 @@ impl Storage for SqliteStorage {
 
     async fn record_star_payment_idempotent(&self, payment: &StarPaymentRecord) -> Result<bool> {
         let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let charge_id = &payment.telegram_payment_charge_id;
+        let early_refund =
+            sqlx::query("DELETE FROM star_pending_refunds WHERE telegram_payment_charge_id = ?1")
+                .bind(charge_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                != 0;
+        let refunded = payment.refunded || early_refund;
+        let (evening_delta, saga_delta) = if refunded {
+            (0, 0)
+        } else {
+            payment.credit_grant()
+        };
         let res = sqlx::query(
-            "INSERT OR IGNORE INTO star_payments
-                (telegram_payment_charge_id, user_id, chat_id, product_kind, amount_xtr, payload, refunded, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO star_payments
+                (telegram_payment_charge_id, user_id, chat_id, product_kind, amount_xtr, payload, refunded, created_at_ms, credits_remaining)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (telegram_payment_charge_id) DO NOTHING",
         )
-        .bind(&payment.telegram_payment_charge_id)
+        .bind(charge_id)
         .bind(payment.user_id)
         .bind(payment.chat_id)
         .bind(&payment.product_kind)
         .bind(payment.amount_xtr)
         .bind(&payment.payload)
-        .bind(i64::from(payment.refunded))
+        .bind(refunded)
         .bind(to_i64(payment.created_at_ms)?)
+        .bind(evening_delta + saga_delta)
         .execute(&mut *tx)
         .await?;
-        if res.rows_affected() == 0 {
+        if res.rows_affected() == 0 || refunded {
             tx.commit().await?;
             return Ok(false);
         }
-        let (evening_delta, saga_delta) = match payment.product_kind.as_str() {
-            "evening_1" => (1_i32, 0_i32),
-            "evening_5" => (5_i32, 0_i32),
-            "saga_1" => (0_i32, 1_i32),
-            _ => (0_i32, 0_i32),
-        };
         if evening_delta > 0 || saga_delta > 0 {
             sqlx::query(
                 "INSERT INTO chat_entitlements (chat_id, evening_credits, saga_credits, patron_until_ms, updated_at_ms)
@@ -2843,10 +2916,50 @@ impl Storage for SqliteStorage {
     }
 
     async fn mark_star_payment_refunded(&self, charge_id: &str) -> Result<()> {
-        sqlx::query("UPDATE star_payments SET refunded = 1 WHERE telegram_payment_charge_id = ?1")
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let payment: Option<(i64, String, i32, bool)> = sqlx::query_as(
+            "SELECT chat_id, product_kind, credits_remaining, refunded FROM star_payments
+             WHERE telegram_payment_charge_id = ?1",
+        )
+        .bind(charge_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((chat, kind, remaining, refunded)) = payment {
+            if !refunded {
+                sqlx::query(
+                    "UPDATE star_payments SET refunded = TRUE, credits_remaining = 0
+                             WHERE telegram_payment_charge_id = ?1",
+                )
+                .bind(charge_id)
+                .execute(&mut *tx)
+                .await?;
+                if remaining > 0 {
+                    let saga = kind == "saga_1";
+                    let revoked = sqlx::query(
+                        "UPDATE chat_entitlements SET evening_credits = evening_credits - ?2,
+                         saga_credits = saga_credits - ?3, updated_at_ms = ?4 WHERE chat_id = ?1",
+                    )
+                    .bind(chat)
+                    .bind(if saga { 0 } else { remaining })
+                    .bind(if saga { remaining } else { 0 })
+                    .bind(chrono::Utc::now().timestamp_millis())
+                    .execute(&mut *tx)
+                    .await?;
+                    if revoked.rows_affected() != 1 {
+                        return Err(StorageError::CreditMismatch);
+                    }
+                }
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO star_pending_refunds (telegram_payment_charge_id)
+                         VALUES (?1) ON CONFLICT (telegram_payment_charge_id) DO NOTHING",
+            )
             .bind(charge_id)
-            .execute(&self.writer)
+            .execute(&mut *tx)
             .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2883,26 +2996,10 @@ impl Storage for SqliteStorage {
     }
 
     async fn consume_chat_credit(&self, chat_id: i64, mode: CampaignMode) -> Result<bool> {
-        let now = to_i64(u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0))?;
-        let query = match mode {
-            CampaignMode::Oneshot => return Ok(true),
-            CampaignMode::Evening => {
-                "UPDATE chat_entitlements
-                    SET evening_credits = evening_credits - 1, updated_at_ms = ?2
-                  WHERE chat_id = ?1 AND evening_credits > 0"
-            }
-            CampaignMode::Saga => {
-                "UPDATE chat_entitlements
-                    SET saga_credits = saga_credits - 1, updated_at_ms = ?2
-                  WHERE chat_id = ?1 AND saga_credits > 0"
-            }
-        };
-        let res = sqlx::query(query)
-            .bind(chat_id)
-            .bind(now)
-            .execute(&self.writer)
-            .await?;
-        Ok(res.rows_affected() == 1)
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let spent = spend_credit(&mut tx, chat_id, mode).await?;
+        tx.commit().await?;
+        Ok(spent)
     }
 
     async fn count_chat_generated_oneshots_since(
@@ -4270,6 +4367,45 @@ mod tests {
             storage.commit_turn_resolution(&commit).await.unwrap_err(),
             StorageError::TenantMismatch { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn migration_0017_revokes_only_the_unspent_part_of_legacy_refunds() {
+        let db = SqliteStorage::new("sqlite::memory:").await.unwrap();
+        for m in MIGRATOR.iter().filter(|m| m.version <= 16) {
+            sqlx::raw_sql(m.sql.clone())
+                .execute(&db.writer)
+                .await
+                .unwrap();
+        }
+        // Three of the first five credits were used. The second pack is intact.
+        sqlx::raw_sql(
+            "INSERT INTO chat_entitlements VALUES (7, 7, 1, 123, 10);
+             INSERT INTO star_payments VALUES
+               ('used', 7, 7, 'evening_5', 100, 'a', 1, 1),
+               ('new', 7, 7, 'evening_5', 100, 'b', 0, 2),
+               ('tip', 7, 7, 'tip_25', 25, 'c', 1, 3),
+               ('saga', 7, 7, 'saga_1', 75, 'd', 0, 4);",
+        )
+        .execute(&db.writer)
+        .await
+        .unwrap();
+        let m = MIGRATOR.iter().find(|m| m.version == 17).unwrap();
+        sqlx::raw_sql(m.sql.clone())
+            .execute(&db.writer)
+            .await
+            .unwrap();
+        db.mark_star_payment_refunded("used").await.unwrap();
+        let e = db.get_chat_entitlements(7).await.unwrap();
+        assert_eq!(
+            (e.evening_credits, e.saga_credits, e.patron_until_ms),
+            (5, 1, Some(123))
+        );
+        db.mark_star_payment_refunded("new").await.unwrap();
+        assert_eq!(
+            db.get_chat_entitlements(7).await.unwrap().evening_credits,
+            0
+        );
     }
 
     #[tokio::test]

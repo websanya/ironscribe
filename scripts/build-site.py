@@ -26,7 +26,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
-VERSION = "0.19.0"
+VERSION = "0.19.1"
 RELEASE_DATE = "2026-12-29"
 BASE_URL = "https://websanya.github.io/ironscribe"
 REPO_URL = "https://github.com/websanya/ironscribe"
@@ -200,7 +200,7 @@ CONTENT = {
             ),
             (
                 "What does it cost?",
-                "Ironscribe is open source. Hosting and model usage have their own costs. Operators can accept voluntary Telegram Stars tips in private chats. Evening and Saga need credits only if the operator also enables adventure sales.",
+                "Ironscribe is open source. Hosting and model usage have their own costs. Operators can accept tips of 10, 25, 50, 100 or 250 Telegram Stars in private chats. Tips go to the bot balance. Evening and Saga need credits only if the operator also enables adventure sales.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION} by Alexander Goncharov (websanya). Dual-licensed MIT / Apache-2.0.",
@@ -365,7 +365,7 @@ CONTENT = {
             ),
             (
                 "Сколько это стоит?",
-                "Исходный код открыт. Расходы зависят от хостинга и тарифов провайдера модели. В личке можно оставить добровольные чаевые звездами. Кредиты для «Вечера» и «Саги» нужны только при включенной продаже приключений.",
+                "Исходный код открыт. Расходы зависят от хостинга и тарифов провайдера модели. В личке можно оставить 10, 25, 50, 100 или 250 Stars. Чаевые поступают на баланс бота. Кредиты для «Вечера» и «Саги» нужны только при включенной продаже приключений.",
             ),
         ],
         "footer_note": f"Ironscribe v{VERSION}, автор Александр Гончаров (websanya). Двойная лицензия MIT / Apache-2.0.",

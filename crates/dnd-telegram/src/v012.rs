@@ -75,6 +75,20 @@ pub struct StarsProduct {
 
 pub const STARS_CATALOG: &[StarsProduct] = &[
     StarsProduct {
+        id: "tip_10",
+        title: "Угостить мастера (10 ★)",
+        description: "Добровольная поддержка работы ИИ-ведущего Ironscribe.",
+        price_label: "Поддержка мастера",
+        amount_xtr: 10,
+    },
+    StarsProduct {
+        id: "tip_25",
+        title: "Угостить мастера (25 ★)",
+        description: "Добровольная поддержка работы ИИ-ведущего Ironscribe.",
+        price_label: "Поддержка мастера",
+        amount_xtr: 25,
+    },
+    StarsProduct {
         id: "tip_50",
         title: "Угостить мастера (50 ★)",
         description: "Добровольная поддержка работы ИИ-ведущего Ironscribe.",
@@ -142,7 +156,7 @@ pub(crate) fn paysupport_text(username: Option<&str>) -> String {
 pub const TERMS_TEXT: &str = concat!(
     "<b>Условия использования Ironscribe</b>\n\n",
     "1. Бесплатный стартовый ваншот доступен всегда без оплаты.\n",
-    "2. Telegram Stars (XTR) можно отправить как разовые чаевые без игровых преимуществ. Если включена покупка приключений, кредит получает текущий чат. По вопросам возврата откройте /paysupport.\n",
+    "2. Разовые чаевые в Telegram Stars (XTR) поступают на баланс бота и не дают игровых преимуществ. Если включена покупка приключений, кредит получает текущий чат. По вопросам возврата откройте /paysupport.\n",
     "3. Ключи /byok шифруются алгоритмом XChaCha20-Poly1305 и никогда не пишутся в логи.\n",
     "4. Вы всегда можете выгрузить историю партии командой /export.",
 );
@@ -468,11 +482,18 @@ pub fn party_support_keyboard(chars: &[CharacterSheet]) -> Option<InlineKeyboard
 /// Voluntary support and adventure purchases are separate actions.
 #[must_use]
 pub fn stars_donate_keyboard() -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![vec![
-        InlineKeyboardButton::callback("50 ★", format!("{CB_PREFIX_PAY}tip_50")),
-        InlineKeyboardButton::callback("100 ★", format!("{CB_PREFIX_PAY}tip_100")),
-        InlineKeyboardButton::callback("250 ★", format!("{CB_PREFIX_PAY}tip_250")),
-    ]])
+    let tips: Vec<_> = STARS_CATALOG
+        .iter()
+        .filter(|p| p.id.starts_with("tip_"))
+        .collect();
+    InlineKeyboardMarkup::new(tips.chunks(3).map(|row| {
+        row.iter().map(|product| {
+            InlineKeyboardButton::callback(
+                format!("{} ★", product.amount_xtr),
+                format!("{CB_PREFIX_PAY}{}", product.id),
+            )
+        })
+    }))
 }
 
 #[must_use]
@@ -915,9 +936,70 @@ fn history_payment(item: &serde_json::Value) -> Option<StarPaymentRecord> {
     })
 }
 
-// Repeat the scan to recover missed updates and refunds. The storage transaction
-// awards credits only on the first insert for a Telegram charge.
-async fn reconcile_page(bot: &TgBot, storage: &Arc<dyn Storage>, offset: u32) -> Result<u32, ()> {
+// A refund may be on a later page. Scan refunds first, then replay only
+// the range of full pages containing purchases. Keep no payment data in memory between requests.
+#[derive(Clone, Copy, Default)]
+struct StarsScan {
+    offset: u32,
+    first_purchase_page: Option<u32>,
+    replay_until: Option<u32>,
+}
+
+impl StarsScan {
+    async fn apply(
+        mut self,
+        storage: &dyn Storage,
+        items: &[serde_json::Value],
+    ) -> Result<Self, ()> {
+        for item in items {
+            let receiver = &item["receiver"];
+            if receiver["type"] == "user"
+                && receiver["transaction_type"] == "invoice_payment"
+                && let Some(id) = item["id"].as_str().filter(|s| !s.is_empty())
+            {
+                storage
+                    .mark_star_payment_refunded(id)
+                    .await
+                    .map_err(|_| ())?;
+            }
+        }
+        let full = items.len() == 100;
+        for payment in items.iter().filter_map(history_payment) {
+            let tip = payment.product_kind.starts_with("tip_");
+            if self.replay_until.is_some() {
+                if tip {
+                    continue;
+                }
+            } else if !tip && full {
+                self.first_purchase_page.get_or_insert(self.offset);
+                continue;
+            }
+            storage
+                .record_star_payment_idempotent(&payment)
+                .await
+                .map_err(|_| ())?;
+        }
+        let next = self.offset.saturating_add(100);
+        if full && self.replay_until.is_none_or(|end| next < end) {
+            self.offset = next;
+            return Ok(self);
+        }
+        if let Some(first) = self.first_purchase_page {
+            return Ok(Self {
+                offset: first,
+                first_purchase_page: None,
+                replay_until: Some(self.offset),
+            });
+        }
+        Ok(Self::default())
+    }
+}
+
+async fn reconcile_page(
+    bot: &TgBot,
+    storage: &Arc<dyn Storage>,
+    scan: StarsScan,
+) -> Result<StarsScan, ()> {
     #[derive(serde::Deserialize)]
     struct History {
         transactions: Vec<serde_json::Value>,
@@ -927,31 +1009,12 @@ async fn reconcile_page(bot: &TgBot, storage: &Arc<dyn Storage>, offset: u32) ->
         .raw()
         .call::<_, History>(
             "getStarTransactions",
-            &serde_json::json!({"offset":offset,"limit":100}),
+            &serde_json::json!({"offset":scan.offset,"limit":100}),
             std::time::Duration::from_secs(10),
         )
         .await
         .map_err(|_| ())?;
-    for item in &history.transactions {
-        if item["receiver"]["type"] == "user" {
-            if let Some(charge) = item["id"].as_str().filter(|s| !s.is_empty()) {
-                storage
-                    .mark_star_payment_refunded(charge)
-                    .await
-                    .map_err(|_| ())?;
-            }
-        } else if let Some(payment) = history_payment(item) {
-            storage
-                .record_star_payment_idempotent(&payment)
-                .await
-                .map_err(|_| ())?;
-        }
-    }
-    Ok(if history.transactions.len() == 100 {
-        offset.saturating_add(100)
-    } else {
-        0
-    })
+    scan.apply(storage.as_ref(), &history.transactions).await
 }
 
 pub(crate) async fn reconcile_stars(
@@ -960,11 +1023,15 @@ pub(crate) async fn reconcile_stars(
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     use std::time::Duration;
-    let mut offset = 0;
+    let mut scan = StarsScan::default();
     loop {
-        let delay = if let Ok(next) = reconcile_page(&bot, &storage, offset).await {
-            offset = next;
-            if next == 0 { 300 } else { 5 }
+        let delay = if let Ok(next) = reconcile_page(&bot, &storage, scan).await {
+            scan = next;
+            if scan.offset == 0 && scan.replay_until.is_none() {
+                300
+            } else {
+                5
+            }
         } else {
             tracing::warn!("Stars history unavailable, retrying in one minute");
             60
@@ -1485,6 +1552,52 @@ mod tests {
         assert!(history_payment(&row).is_none());
     }
 
+    #[tokio::test]
+    async fn recovery_never_exposes_credits_for_a_purchase_refunded_on_a_later_page() {
+        let db = dnd_storage::sqlite::SqliteStorage::new("sqlite::memory:")
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        let purchase = serde_json::json!({
+            "id":"old", "date":10, "amount":25,
+            "source":{"type":"user","transaction_type":"invoice_payment","user":{"id":42},
+                "invoice_payload":"v1:evening_1:42:42"}
+        });
+        let refund = serde_json::json!({
+            "id":"old", "date":11, "amount":25,
+            "receiver":{"type":"user","transaction_type":"invoice_payment","user":{"id":42}}
+        });
+        let mut page = vec![serde_json::Value::Null; 100];
+        page[0] = purchase.clone();
+        let mut valid = purchase.clone();
+        valid["id"] = "valid".into();
+        page[1] = valid;
+        let scan = StarsScan::default().apply(&db, &page).await.unwrap();
+        assert_eq!(scan.offset, 100);
+        assert_eq!(
+            db.get_chat_entitlements(42).await.unwrap().evening_credits,
+            0
+        );
+        let mut second = vec![serde_json::Value::Null; 100];
+        second[99] = refund.clone();
+        let end = scan.apply(&db, &second).await.unwrap();
+        let replay = end.apply(&db, &[]).await.unwrap();
+        assert_eq!(replay.replay_until, Some(200));
+        let next = replay.apply(&db, &page).await.unwrap();
+        assert_eq!(next.offset, 100);
+        let done = next.apply(&db, &second).await.unwrap();
+        assert_eq!((done.offset, done.replay_until), (0, None));
+        assert_eq!(
+            db.get_chat_entitlements(42).await.unwrap().evening_credits,
+            1
+        );
+        done.apply(&db, &[purchase, refund]).await.unwrap();
+        assert_eq!(
+            db.get_chat_entitlements(42).await.unwrap().evening_credits,
+            1
+        );
+    }
+
     #[test]
     fn tips_only_rejects_old_adventure_invoices() {
         let full = MonetizationConfig {
@@ -1496,11 +1609,34 @@ mod tests {
             ..full.clone()
         };
         assert!(!tips_only.purchases_enabled());
-        assert!(valid_stars_precheckout(
+        for amount in [10, 25, 50, 100, 250] {
+            let payload = format!("v1:tip_{amount}:42:42");
+            assert!(valid_stars_precheckout(
+                &tips_only, "XTR", amount, &payload, 42
+            ));
+            assert!(!valid_stars_precheckout(
+                &tips_only,
+                "XTR",
+                amount + 1,
+                &payload,
+                42
+            ));
+            assert!(!valid_stars_precheckout(
+                &tips_only, "XTR", amount, &payload, 43
+            ));
+        }
+        assert!(!valid_stars_precheckout(
             &tips_only,
             "XTR",
-            50,
-            "v1:tip_50:42:42",
+            20,
+            "v1:tip_20:42:42",
+            42
+        ));
+        assert!(!valid_stars_precheckout(
+            &tips_only,
+            "XTR",
+            25,
+            "v1:evening_1:42:42",
             42
         ));
         assert!(!valid_stars_precheckout(
@@ -1513,16 +1649,37 @@ mod tests {
     }
 
     #[test]
-    fn support_and_purchase_are_separate_and_precheckout_checks_payer() {
-        let full = MonetizationConfig {
-            stars_payments_enabled: true,
-            ..Default::default()
-        };
+    fn tip_buttons_are_separate_from_adventure_purchases() {
         let tips = stars_donate_keyboard();
         let purchases = stars_purchase_keyboard();
         let tip_data = format!("{:?}", tips.inline_keyboard);
         let purchase_data = format!("{:?}", purchases.inline_keyboard);
-        for id in ["tip_50", "tip_100", "tip_250"] {
+        assert_eq!(
+            tips.inline_keyboard
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            [3, 2]
+        );
+        let values = serde_json::to_value(&tips).unwrap();
+        let callbacks: Vec<_> = values["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap())
+            .map(|b| b["callback_data"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            callbacks,
+            [
+                "pay:tip_10",
+                "pay:tip_25",
+                "pay:tip_50",
+                "pay:tip_100",
+                "pay:tip_250"
+            ]
+        );
+        for id in ["tip_10", "tip_25", "tip_50", "tip_100", "tip_250"] {
             assert!(tip_data.contains(id));
             assert!(!purchase_data.contains(id));
         }
@@ -1532,6 +1689,14 @@ mod tests {
         assert!(!tip_data.contains("evening_1"));
         assert!(purchase_data.contains("evening_1"));
         assert!(purchase_data.contains("saga_1"));
+    }
+
+    #[test]
+    fn precheckout_checks_payer_and_product_in_full_mode() {
+        let full = MonetizationConfig {
+            stars_payments_enabled: true,
+            ..Default::default()
+        };
         assert!(valid_stars_precheckout(
             &full,
             "XTR",
