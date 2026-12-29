@@ -4782,6 +4782,18 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
     }
 
     register_scoped_commands(&bot, &ctx).await;
+    if let Some(owner) = ctx
+        .monetization
+        .bot_owner_user_id
+        .filter(|owner| *owner > 0)
+    {
+        ctx.tasks.spawn(crate::v012::notify_tips(
+            bot.clone(),
+            ctx.coordinator.storage.clone(),
+            owner,
+            ctx.tasks.cancel_token(),
+        ));
+    }
     if ctx.monetization.stars_payments_enabled || ctx.monetization.bot_owner_user_id.is_some() {
         ctx.tasks.spawn(crate::v012::reconcile_stars(
             bot.clone(),

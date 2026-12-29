@@ -785,3 +785,57 @@ fn slot_started_ignores_edits_and_revisions() {
     assert!(!should_record_slot_started(false, true, 1));
     assert!(!should_record_slot_started(false, false, 2));
 }
+
+#[tokio::test]
+async fn tip_alert_dms_only_the_owner_once() {
+    use crate::v012::deliver_tip_alert;
+    use dnd_storage::{StarPaymentRecord, Storage as _, sqlite::SqliteStorage};
+    use tokio::net::TcpListener;
+
+    let db = SqliteStorage::new("sqlite::memory:").await.unwrap();
+    db.migrate().await.unwrap();
+    let tip = StarPaymentRecord {
+        telegram_payment_charge_id: "private-charge".into(),
+        user_id: 7,
+        chat_id: 7,
+        product_kind: "tip_10".into(),
+        amount_xtr: 10,
+        payload: "v1:tip_10:7:7".into(),
+        refunded: false,
+        created_at_ms: 1,
+    };
+    db.record_star_payment_idempotent(&tip).await.unwrap();
+    let metrics = Arc::new(Metrics::new("test", "sqlite"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let inner = Bot::with_client("123:test", client.clone()).set_api_url(url.parse().unwrap());
+    let observer = Arc::new(crate::MetricsRawObserver { metrics });
+    let raw = tg_raw::TgRaw::new(client, &url, "123:test", observer);
+    let bot = tg_raw::StyledBot::new(inner, raw, Arc::new(crate::IronscribeButtonPolicy))
+        .throttle(teloxide::adaptors::throttle::Limits::default());
+
+    let chat = json!({"id": 42, "type": "private", "first_name": "Owner"});
+    let server = tokio::spawn(capture_stakes_cards(listener, chat, false));
+    assert!(!deliver_tip_alert(&bot, &db, -100).await.unwrap());
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            deliver_tip_alert(&bot, &db, 42)
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    );
+    let cards = server.await.unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["chat_id"], 42);
+    let reference = dnd_storage::tip_reference("private-charge");
+    assert_eq!(reference.len(), 12);
+    assert_eq!(
+        cards[0]["text"],
+        format!("Ironscribe получил чаевые · 10 ⭐\nОперация {reference}")
+    );
+    assert!(!db.record_star_payment_idempotent(&tip).await.unwrap());
+    assert!(!deliver_tip_alert(&bot, &db, 42).await.unwrap());
+}

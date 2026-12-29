@@ -200,6 +200,19 @@ pub struct StarPaymentRecord {
     pub created_at_ms: u64,
 }
 
+/// Short reference for matching retries without exposing a Telegram charge ID.
+#[must_use]
+pub fn tip_reference(charge_id: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(charge_id.as_bytes());
+    let mut out = String::with_capacity(12);
+    for byte in &digest[..6] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 impl StarPaymentRecord {
     fn credit_grant(&self) -> (i32, i32) {
         match self.product_kind.as_str() {
@@ -702,6 +715,15 @@ pub trait Storage: Send + Sync {
     /// Atomically insert a Stars payment record keyed by `telegram_payment_charge_id` and grant
     /// its credits. Returns `true` if newly recorded, `false` if already processed.
     async fn record_star_payment_idempotent(&self, payment: &StarPaymentRecord) -> Result<bool>;
+    /// Claim the next due tip notification lease, returning
+    /// `(telegram_payment_charge_id, amount_xtr, refunded)` or `None` when nothing is due.
+    async fn claim_tip_alert(
+        &self,
+        now_ms: i64,
+        until_ms: i64,
+    ) -> Result<Option<(String, i32, bool)>>;
+    /// Ack a tip notification lease; no-op when the lease is no longer held.
+    async fn finish_tip_alert(&self, charge_id: &str, until_ms: i64) -> Result<()>;
     async fn mark_star_payment_refunded(&self, charge_id: &str) -> Result<()>;
     async fn get_chat_entitlements(&self, chat_id: i64) -> Result<ChatEntitlements>;
     async fn consume_chat_credit(&self, chat_id: i64, mode: CampaignMode) -> Result<bool>;

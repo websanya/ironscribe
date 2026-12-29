@@ -1185,6 +1185,26 @@ impl Storage for InstrumentedStorage {
             self.inner.record_star_payment_idempotent(payment).await,
         )
     }
+    async fn claim_tip_alert(
+        &self,
+        now_ms: i64,
+        until_ms: i64,
+    ) -> dnd_storage::Result<Option<(String, i32, bool)>> {
+        let t0 = Instant::now();
+        self.observe(
+            "claim_tip_alert",
+            t0,
+            self.inner.claim_tip_alert(now_ms, until_ms).await,
+        )
+    }
+    async fn finish_tip_alert(&self, charge_id: &str, until_ms: i64) -> dnd_storage::Result<()> {
+        let t0 = Instant::now();
+        self.observe(
+            "finish_tip_alert",
+            t0,
+            self.inner.finish_tip_alert(charge_id, until_ms).await,
+        )
+    }
     async fn mark_star_payment_refunded(&self, charge_id: &str) -> dnd_storage::Result<()> {
         let t0 = Instant::now();
         self.observe(
