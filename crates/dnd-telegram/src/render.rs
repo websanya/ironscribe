@@ -90,7 +90,10 @@ pub(crate) const RULES_GUIDE: &str = concat!(
 pub(crate) const INFO_RULES_CALLBACK: &str = "info:rules";
 pub(crate) const INFO_NEW_PICKER_CALLBACK: &str = "info:new";
 
-pub(crate) fn welcome_keyboard(donate_url: Option<&str>) -> InlineKeyboardMarkup {
+pub(crate) fn welcome_keyboard(
+    support_available: bool,
+    purchases_available: bool,
+) -> InlineKeyboardMarkup {
     let mut rows = vec![
         vec![
             InlineKeyboardButton::callback("▶️ Быстрый старт", "fmt:0:c"),
@@ -101,26 +104,23 @@ pub(crate) fn welcome_keyboard(donate_url: Option<&str>) -> InlineKeyboardMarkup
             INFO_RULES_CALLBACK,
         )],
     ];
-    if let Some(url) = donate_url.and_then(|u| reqwest::Url::parse(u).ok()) {
-        rows.push(vec![InlineKeyboardButton::url("Поддержать бота", url)]);
+    if purchases_available {
+        rows.push(vec![InlineKeyboardButton::callback(
+            "Купить приключение",
+            "info:buy",
+        )]);
+    }
+    if support_available {
+        rows.push(vec![InlineKeyboardButton::callback(
+            "❤️ Поддержать мастера",
+            "info:support",
+        )]);
     }
     InlineKeyboardMarkup::new(rows)
 }
 
-pub(crate) fn rules_guide_html(donate_url: Option<&str>) -> String {
-    match donate_url {
-        Some(url) => format!(
-            "{RULES_GUIDE}\n\nПомочь оплатить работу ИИ: <a href=\"{0}\">{0}</a>",
-            escape_html(url)
-        ),
-        None => RULES_GUIDE.to_owned(),
-    }
-}
-
-pub(crate) fn sanitize_donate_url(raw: Option<String>) -> Option<String> {
-    let trimmed = raw?.trim().to_owned();
-    let parsed = reqwest::Url::parse(&trimmed).ok()?;
-    matches!(parsed.scheme(), "https" | "http").then(|| parsed.to_string())
+pub(crate) fn rules_guide_html() -> String {
+    RULES_GUIDE.to_owned()
 }
 
 pub(crate) fn extract_natural_d20(roll: &dnd_domain::dice::RollResult) -> Option<u8> {
@@ -181,24 +181,12 @@ pub(crate) fn is_billing_exhausted_str(err: &str) -> bool {
     err.contains("billing or quota exhausted")
 }
 
-pub(crate) fn format_billing_exhausted_html(
-    donate_url: Option<&str>,
-    has_admin_alert: bool,
-) -> String {
-    match donate_url {
-        Some(url) => format!(
-            "У ИИ-мастера закончились средства на работу ИИ. Ход не потерян, попробуйте чуть позже.\n\n\
-             Помочь оплатить работу ИИ: <a href=\"{0}\">{0}</a>",
-            escape_html(url)
-        ),
-        None if has_admin_alert => {
-            "У ИИ-мастера закончились средства на работу ИИ. Ход не потерян, администратор уже уведомлен."
-                .to_owned()
-        }
-        None => {
-            "У ИИ-мастера закончились средства на работу ИИ. Ход не потерян, попробуйте чуть позже."
-                .to_owned()
-        }
+pub(crate) fn format_billing_exhausted_html(has_admin_alert: bool) -> String {
+    if has_admin_alert {
+        "У ИИ-мастера закончились средства на работу ИИ. Ход не потерян, администратор уже уведомлен.".to_owned()
+    } else {
+        "У ИИ-мастера закончились средства на работу ИИ. Ход не потерян, попробуйте чуть позже."
+            .to_owned()
     }
 }
 

@@ -496,6 +496,16 @@ pub(crate) async fn send_active_oneshot(
     Ok(())
 }
 
+fn append_support_button(keyboard: &mut Option<InlineKeyboardMarkup>) {
+    keyboard
+        .get_or_insert_with(|| InlineKeyboardMarkup::new(Vec::<Vec<InlineKeyboardButton>>::new()))
+        .inline_keyboard
+        .push(vec![InlineKeyboardButton::callback(
+            "❤️ Поддержать мастера",
+            "info:support",
+        )]);
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn send_resolution_parts(
     bot: &TgBot,
@@ -566,9 +576,16 @@ pub(crate) async fn send_resolution_parts(
             }
             continue;
         }
-        let keyboard = (Some(idx) == last_non_empty)
+        let mut keyboard = (Some(idx) == last_non_empty)
             .then(|| action_keyboard.clone())
             .flatten();
+        if Some(idx) == last_non_empty
+            && res.is_campaign_finished
+            && is_private
+            && ctx.monetization.stars_payments_enabled
+        {
+            append_support_button(&mut keyboard);
+        }
         let sent = match send_text_html(bot, &ctx.metrics, target, chunk, keyboard.clone()).await {
             Ok(msg) => msg,
             Err(teloxide::RequestError::MigrateToChatId(new_id)) => {
@@ -819,6 +836,12 @@ pub(crate) async fn send_short_resolution_parts(
         }
         if let Some(rec_id) = res.turn_record_id.as_deref() {
             rows.push(vec![crate::short_post::details_button(rec_id)]);
+        }
+        if res.is_campaign_finished && is_private && ctx.monetization.stars_payments_enabled {
+            rows.push(vec![InlineKeyboardButton::callback(
+                "❤️ Поддержать мастера",
+                "info:support",
+            )]);
         }
         let kb = (!rows.is_empty()).then_some(InlineKeyboardMarkup::new(rows));
         let sent =
@@ -1762,6 +1785,79 @@ mod opening_tests {
         }
     }
 
+    #[test]
+    fn full_finale_support_appends_to_existing_keyboard() {
+        let mut keyboard = Some(InlineKeyboardMarkup::new(vec![vec![
+            InlineKeyboardButton::callback("Действие", "existing"),
+        ]]));
+        append_support_button(&mut keyboard);
+        let rows = keyboard.unwrap().inline_keyboard;
+        assert_eq!(rows.len(), 2);
+        assert!(format!("{:?}", rows[0]).contains("existing"));
+        assert!(format!("{:?}", rows[1]).contains("info:support"));
+    }
+
+    #[tokio::test]
+    async fn finale_support_is_private_optional_and_preserves_details() {
+        for (chat_id, short, enabled) in [
+            (100, true, true),
+            (100, false, true),
+            (-100, true, true),
+            (-100, false, true),
+            (100, true, false),
+            (100, false, false),
+        ] {
+            let storage = SqliteStorage::new("sqlite::memory:").await.unwrap();
+            storage.migrate().await.unwrap();
+            let coordinator = Arc::new(TurnCoordinator::new(
+                Arc::new(storage),
+                Arc::new(MockLlmProvider::new(Vec::new())),
+                "mock".to_owned(),
+                starter_oneshot_ashen_dawn(),
+            ));
+            let metrics = Arc::new(Metrics::new("test", "sqlite"));
+            let ctx = BotContext::new(coordinator, metrics)
+                .with_short_delivery_enabled(short)
+                .with_monetization(crate::v012::MonetizationConfig {
+                    stars_payments_enabled: enabled,
+                    ..Default::default()
+                });
+            let mut res = super::delivery_committed_tests::test_resolution();
+            res.is_campaign_finished = true;
+            res.narration = "История завершилась.".to_owned();
+            if short {
+                res.turn_record_id = Some("record-1".to_owned());
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bot = loopback_bot(&listener, ctx.metrics.clone());
+            let server = tokio::spawn(capture_opening(listener, chat_id, chat_id > 0));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                send_resolution_parts(
+                    &bot,
+                    ChatTarget::from_db(chat_id, None),
+                    &ctx,
+                    None,
+                    &res,
+                    0,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let request = server.await.unwrap();
+            let body = request.to_string();
+            assert_eq!(
+                body.contains("info:support"),
+                chat_id > 0 && enabled,
+                "{body}"
+            );
+            if short {
+                assert!(body.contains("dt:record-1"), "{body}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn full_delivery_keeps_single_paragraph_intro_order() {
         let bundled = starter_oneshot_ashen_dawn();
@@ -1844,7 +1940,7 @@ mod delivery_committed_tests {
     use dnd_storage::{PendingDelivery, sqlite::SqliteStorage};
     use dnd_telemetry::{Metrics, PlayEventLabel};
 
-    fn test_resolution() -> WindowResolution {
+    pub(super) fn test_resolution() -> WindowResolution {
         WindowResolution {
             window_id: WindowId("w-1".into()),
             campaign_id: CampaignId("camp-1".into()),

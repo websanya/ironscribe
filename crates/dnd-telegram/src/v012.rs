@@ -441,15 +441,19 @@ pub fn party_support_keyboard(chars: &[CharacterSheet]) -> Option<InlineKeyboard
     (!rows.is_empty()).then_some(InlineKeyboardMarkup::new(rows))
 }
 
-/// Build `/donate` Stars keyboard when `STARS_PAYMENTS_ENABLED=true`.
+/// Voluntary support and adventure purchases are separate actions.
 #[must_use]
 pub fn stars_donate_keyboard() -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback("50 ★", format!("{CB_PREFIX_PAY}tip_50")),
+        InlineKeyboardButton::callback("100 ★", format!("{CB_PREFIX_PAY}tip_100")),
+        InlineKeyboardButton::callback("250 ★", format!("{CB_PREFIX_PAY}tip_250")),
+    ]])
+}
+
+#[must_use]
+pub fn stars_purchase_keyboard() -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![
-        vec![
-            InlineKeyboardButton::callback("50 ★", format!("{CB_PREFIX_PAY}tip_50")),
-            InlineKeyboardButton::callback("100 ★", format!("{CB_PREFIX_PAY}tip_100")),
-            InlineKeyboardButton::callback("250 ★", format!("{CB_PREFIX_PAY}tip_250")),
-        ],
         vec![
             InlineKeyboardButton::callback("Вечер (25 ★)", format!("{CB_PREFIX_PAY}evening_1")),
             InlineKeyboardButton::callback(
@@ -757,6 +761,10 @@ pub async fn restore_all_member_tags(bot: &TgBot, storage: &Arc<dyn Storage>, ch
     }
 }
 
+fn stars_invoice_allowed(chat_id: i64, user_id: i64, product_id: &str) -> bool {
+    !product_id.starts_with("tip_") || chat_id == user_id
+}
+
 /// Send a Telegram Stars (`XTR`) invoice for `product_id`.
 pub async fn send_stars_invoice(
     bot: &TgBot,
@@ -765,6 +773,9 @@ pub async fn send_stars_invoice(
     user_id: i64,
     product_id: &str,
 ) -> Result<(), String> {
+    if !stars_invoice_allowed(chat_id.0, user_id, product_id) {
+        return Err("Платеж доступен только в личке".to_owned());
+    }
     let product = find_stars_product(product_id).ok_or_else(|| "неизвестный пакет".to_owned())?;
     let payload = format!("v1:{product_id}:{}:{user_id}", chat_id.0);
     let prices = vec![LabeledPrice::new(product.price_label, product.amount_xtr)];
@@ -803,17 +814,36 @@ pub fn parse_stars_payload(payload: &str) -> Option<(&str, i64, i64)> {
     Some((product_id, chat_id, user_id))
 }
 
+fn valid_stars_precheckout(
+    enabled: bool,
+    currency: &str,
+    amount: u32,
+    payload: &str,
+    payer: u64,
+) -> bool {
+    enabled
+        && currency == "XTR"
+        && parse_stars_payload(payload).is_some_and(|(pid, chat_id, uid)| {
+            (chat_id < 0 && matches!(pid, "evening_1" | "evening_5" | "saga_1")
+                || i64::try_from(payer).ok() == Some(uid))
+                && stars_invoice_allowed(chat_id, uid, pid)
+                && find_stars_product(pid).is_some_and(|p| p.amount_xtr == amount)
+        })
+}
+
 /// Handle `pre_checkout_query` immediately (`<=10s` Telegram limit).
 pub async fn handle_pre_checkout_query_impl(
     bot: TgBot,
     q: PreCheckoutQuery,
     stars_enabled: bool,
 ) -> ResponseResult<()> {
-    let valid = stars_enabled
-        && q.currency == "XTR"
-        && parse_stars_payload(&q.invoice_payload).is_some_and(|(pid, _, _)| {
-            find_stars_product(pid).is_some_and(|p| p.amount_xtr == q.total_amount)
-        });
+    let valid = valid_stars_precheckout(
+        stars_enabled,
+        &q.currency,
+        q.total_amount,
+        &q.invoice_payload,
+        q.from.id.0,
+    );
     if valid {
         let _ = bot.answer_pre_checkout_query(q.id, true).send().await;
     } else {
@@ -1248,7 +1278,7 @@ pub async fn check_generation_quota(
         };
         if !has_credit {
             return Err(format!(
-                "Для запуска формата «{}» нужен кредит. Пополнить через /donate.",
+                "Для запуска формата «{}» нужен кредит. Купить приключение: /buy.",
                 campaign_mode.label_ru()
             ));
         }
@@ -1281,6 +1311,94 @@ mod tests {
         assert!(tag.chars().count() <= 16);
         assert!(tag.starts_with("Воин Торин"));
         assert!(!tag.contains('⚔'));
+    }
+
+    #[test]
+    fn support_and_purchase_are_separate_and_precheckout_checks_payer() {
+        let tips = stars_donate_keyboard();
+        let purchases = stars_purchase_keyboard();
+        let tip_data = format!("{:?}", tips.inline_keyboard);
+        let purchase_data = format!("{:?}", purchases.inline_keyboard);
+        for id in ["tip_50", "tip_100", "tip_250"] {
+            assert!(tip_data.contains(id));
+            assert!(!purchase_data.contains(id));
+        }
+        assert!(stars_invoice_allowed(42, 42, "tip_50"));
+        assert!(!stars_invoice_allowed(-100, 42, "tip_50"));
+        assert!(stars_invoice_allowed(-100, 42, "evening_1"));
+        assert!(!tip_data.contains("evening_1"));
+        assert!(purchase_data.contains("evening_1"));
+        assert!(purchase_data.contains("saga_1"));
+        assert!(valid_stars_precheckout(
+            true,
+            "XTR",
+            25,
+            "v1:evening_1:-100123:42",
+            42
+        ));
+        assert!(!valid_stars_precheckout(
+            true,
+            "XTR",
+            50,
+            "v1:tip_50:-100123:42",
+            42
+        ));
+        assert!(valid_stars_precheckout(
+            true,
+            "XTR",
+            50,
+            "v1:tip_50:42:42",
+            42
+        ));
+        assert!(valid_stars_precheckout(
+            true,
+            "XTR",
+            25,
+            "v1:evening_1:-100123:42",
+            43
+        ));
+        assert!(valid_stars_precheckout(
+            true,
+            "XTR",
+            100,
+            "v1:evening_5:-100123:42",
+            43
+        ));
+        assert!(valid_stars_precheckout(
+            true,
+            "XTR",
+            75,
+            "v1:saga_1:-100123:42",
+            43
+        ));
+        assert!(!valid_stars_precheckout(
+            true,
+            "XTR",
+            25,
+            "v1:evening_1:42:42",
+            43
+        ));
+        assert!(!valid_stars_precheckout(
+            true,
+            "XTR",
+            50,
+            "v1:tip_50:42:42",
+            43
+        ));
+        assert!(!valid_stars_precheckout(
+            false,
+            "XTR",
+            25,
+            "v1:evening_1:-100123:42",
+            42
+        ));
+        assert!(!valid_stars_precheckout(
+            true,
+            "XTR",
+            50,
+            "v1:evening_1:-100123:42",
+            42
+        ));
     }
 
     #[test]
@@ -1429,7 +1547,16 @@ mod tests {
         let kb_themed = adventure_format_keyboard_with_tone("пираты", CampaignTone::Classic);
         assert_eq!(kb_themed.inline_keyboard.len(), 2);
 
-        let welcome = crate::render::welcome_keyboard(None);
+        let welcome = crate::render::welcome_keyboard(false, false);
+        let disabled = format!("{:?}", welcome.inline_keyboard);
+        assert!(!disabled.contains("info:support"));
+        assert!(!disabled.contains("info:buy"));
+        let private = format!(
+            "{:?}",
+            crate::render::welcome_keyboard(true, true).inline_keyboard
+        );
+        assert!(private.contains("info:support"));
+        assert!(private.contains("info:buy"));
         assert_eq!(welcome.inline_keyboard[0].len(), 2);
         assert!(matches!(
             &welcome.inline_keyboard[0][0].kind,

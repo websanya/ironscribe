@@ -278,6 +278,7 @@ pub enum CommandLabel {
     Rest,
     Tags,
     Donate,
+    Buy,
     PaySupport,
     Terms,
     Byok,

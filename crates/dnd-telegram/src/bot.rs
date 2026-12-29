@@ -60,7 +60,7 @@ use crate::render::{
     format_billing_exhausted_html, format_generation_progress, format_hero_card, format_scoreboard,
     format_stakes_card, format_summary, format_waiting_summary, friendly_error_message,
     is_billing_exhausted_str, kind_label, pack_html_blocks, parse_join_archetype, rules_guide_html,
-    sanitize_donate_url, scene_map, v012_callback_alert, welcome_keyboard,
+    scene_map, v012_callback_alert, welcome_keyboard,
 };
 pub use crate::render::{
     chunk_message, escape_html, render_dm_html, render_dm_html_chunks, utf16_len,
@@ -131,8 +131,10 @@ mod commands {
         Rest,
         #[command(description = "вкл/выкл ролевые теги участников (/tags on|off)")]
         Tags(String),
-        #[command(description = "поддержать проект или купить кредиты Stars")]
+        #[command(description = "поддержать мастера")]
         Donate,
+        #[command(description = "купить приключение за Stars")]
+        Buy,
         #[command(
             rename = "paysupport",
             description = "поддержка по оплате Telegram Stars"
@@ -231,8 +233,6 @@ pub struct BotContext {
     pub(crate) tasks: TaskDrain,
     bot_id: OnceLock<teloxide::types::UserId>,
     bot_username: OnceLock<String>,
-    /// Optional validated HTTP(S) donation URL shown on billing exhaustion and `/start` / `/rules`.
-    pub donate_url: Option<String>,
     /// Optional Telegram chat/topic for admin alerts (e.g. LLM balance/quota exhausted or dead outbox).
     pub admin_alert_target: Option<ChatTarget>,
     /// Disabled-by-default Telegram Stars (`XTR`) & BYOK config.
@@ -262,7 +262,6 @@ impl BotContext {
             tasks: TaskDrain::new(),
             bot_id: OnceLock::new(),
             bot_username: OnceLock::new(),
-            donate_url: None,
             admin_alert_target: None,
             monetization: crate::v012::MonetizationConfig::default(),
             short_delivery_enabled: true,
@@ -340,12 +339,6 @@ impl BotContext {
 
     fn bot_username(&self) -> Option<&str> {
         self.bot_username.get().map(String::as_str)
-    }
-
-    #[must_use]
-    pub fn with_donate_url(mut self, url: Option<String>) -> Self {
-        self.donate_url = sanitize_donate_url(url);
-        self
     }
 
     #[must_use]
@@ -646,6 +639,7 @@ const fn cmd_label(cmd: &Command) -> CommandLabel {
         Command::Rest => CommandLabel::Rest,
         Command::Tags(_) => CommandLabel::Tags,
         Command::Donate => CommandLabel::Donate,
+        Command::Buy => CommandLabel::Buy,
         Command::PaySupport => CommandLabel::PaySupport,
         Command::Terms => CommandLabel::Terms,
         Command::Byok(_) => CommandLabel::Byok,
@@ -671,7 +665,7 @@ pub(crate) async fn maybe_notify_admin_billing_exhausted(
         .chars()
         .take(240)
         .collect();
-    let mut alert = format!(
+    let alert = format!(
         "<b>Ironscribe: закончился баланс или квота LLM API</b>\n\
          Модели: DM=<code>{}</code>, Router=<code>{}</code>\n\
          Чат: <code>{}</code>\n\
@@ -681,13 +675,6 @@ pub(crate) async fn maybe_notify_admin_billing_exhausted(
         origin.chat_id.0,
         escape_html(&snippet),
     );
-    if let Some(url) = ctx.donate_url.as_deref() {
-        let _ = write!(
-            alert,
-            "\nСсылка на донаты в чате: <a href=\"{0}\">{0}</a>",
-            escape_html(url)
-        );
-    }
     if let Err(err) = send_text_html(bot, &ctx.metrics, admin_target, &alert, None).await {
         ctx.rollback_billing_alert_slot(prev_slot);
         tracing::warn!(error = %err, "failed to send admin billing alert");
@@ -735,10 +722,7 @@ pub(crate) async fn report_error_with_ctx<E: std::fmt::Display>(
     let raw = dnd_ai::openai::redact_secrets_in_text(&err.to_string());
     tracing::warn!("bot error: {raw}");
     if is_billing_exhausted_str(&raw) {
-        let html = format_billing_exhausted_html(
-            ctx.donate_url.as_deref(),
-            ctx.admin_alert_target.is_some(),
-        );
+        let html = format_billing_exhausted_html(ctx.admin_alert_target.is_some());
         let _ = send_text_html(bot, &ctx.metrics, target, &html, None).await;
         maybe_notify_admin_billing_exhausted(bot, ctx, target, &raw).await;
         return Ok(());
@@ -1189,20 +1173,16 @@ async fn cmd_info_and_settings(
                 &ctx.metrics,
                 target,
                 welcome,
-                Some(welcome_keyboard(ctx.donate_url.as_deref())),
+                Some(welcome_keyboard(
+                    is_private && ctx.monetization.stars_payments_enabled,
+                    is_private && ctx.monetization.stars_payments_enabled,
+                )),
             )
             .await?;
             cmd_guard.mark_ok();
         }
         Command::Help | Command::Rules => {
-            let sent = send_text_html(
-                bot,
-                &ctx.metrics,
-                target,
-                &rules_guide_html(ctx.donate_url.as_deref()),
-                None,
-            )
-            .await?;
+            let sent = send_text_html(bot, &ctx.metrics, target, &rules_guide_html(), None).await?;
             schedule_service_cleanup(bot, ctx, chat, sent.id).await;
             cmd_guard.mark_ok();
         }
@@ -1733,6 +1713,48 @@ async fn cmd_new_oneshot(
     Ok(())
 }
 
+async fn send_purchase_menu(
+    bot: &TgBot,
+    ctx: &BotContext,
+    target: ChatTarget,
+) -> ResponseResult<()> {
+    if ctx.monetization.stars_payments_enabled {
+        send_text_html(
+            bot,
+            &ctx.metrics,
+            target,
+            "<b>Купить приключение</b>\n\nКредиты начисляются этому чату.",
+            Some(crate::v012::stars_purchase_keyboard()),
+        )
+        .await?;
+    } else {
+        send_plain(
+            bot,
+            &ctx.metrics,
+            target,
+            "Покупка приключений сейчас отключена.",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn send_support_menu(
+    bot: &TgBot,
+    ctx: &BotContext,
+    target: ChatTarget,
+) -> ResponseResult<()> {
+    let enabled = ctx.monetization.stars_payments_enabled;
+    let text = if enabled {
+        "<b>Поддержать мастера</b>\n\nДобровольные чаевые не дают игровых преимуществ."
+    } else {
+        "Поддержка сейчас недоступна."
+    };
+    let kb = enabled.then(crate::v012::stars_donate_keyboard);
+    send_text_html(bot, &ctx.metrics, target, text, kb).await?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn cmd_monetization_and_tags(
     env: &CmdEnv<'_>,
@@ -1749,26 +1771,21 @@ async fn cmd_monetization_and_tags(
     let is_private = env.is_private;
     match cmd {
         Command::Donate => {
-            let mut text = String::from("<b>Поддержать Ironscribe</b>\n\n");
-            if let Some(url) = ctx.donate_url.as_deref() {
-                let _ = writeln!(
-                    text,
-                    "Внешняя ссылка для поддержки: <a href=\"{0}\">{0}</a>\n",
-                    escape_html(url)
-                );
-            }
-            let kb = if ctx.monetization.stars_payments_enabled {
-                text.push_str(
-                    "Или поддержите проект и откройте длинные форматы за Telegram Stars (★):",
-                );
-                Some(crate::v012::stars_donate_keyboard())
+            if is_private {
+                send_support_menu(bot, ctx, target).await?;
             } else {
-                if ctx.donate_url.is_none() {
-                    text.push_str("Оплата через Telegram Stars сейчас выключена на этом сервере.");
-                }
-                None
-            };
-            send_text_html(bot, &ctx.metrics, target, &text, kb).await?;
+                send_plain(
+                    bot,
+                    &ctx.metrics,
+                    target,
+                    "Эта команда доступна только в личке с ботом.",
+                )
+                .await?;
+            }
+            cmd_guard.mark_ok();
+        }
+        Command::Buy => {
+            send_purchase_menu(bot, ctx, target).await?;
             cmd_guard.mark_ok();
         }
         Command::PaySupport => {
@@ -2525,6 +2542,7 @@ async fn handle_command_inner(
             Box::pin(cmd_new_oneshot(&env, raw_arg, &mut cmd_guard)).await
         }
         Command::Donate
+        | Command::Buy
         | Command::PaySupport
         | Command::Terms
         | Command::Byok(_)
@@ -3727,6 +3745,20 @@ async fn handle_ui_token_callback(
         .map(teloxide::types::MaybeInaccessibleMessage::id);
     let is_private_cb = q.message.as_ref().is_some_and(|m| m.chat().is_private());
 
+    if cancel_token.is_none() && token == "info:buy" {
+        let _ = bot.answer_callback_query(q.id.clone()).send().await;
+        if is_private_cb && let Some(target) = callback_target {
+            send_purchase_menu(bot, ctx, target).await?;
+        }
+        return Ok(());
+    }
+    if cancel_token.is_none() && token == "info:support" {
+        let _ = bot.answer_callback_query(q.id.clone()).send().await;
+        if is_private_cb && let Some(target) = callback_target {
+            send_support_menu(bot, ctx, target).await?;
+        }
+        return Ok(());
+    }
     if cancel_token.is_none() && token == INFO_RULES_CALLBACK {
         let _ = observe_tg(
             &ctx.metrics,
@@ -3737,14 +3769,7 @@ async fn handle_ui_token_callback(
         if let Some(msg) = q.message.as_ref() {
             let target =
                 callback_target.unwrap_or_else(|| ChatTarget::from_db(msg.chat().id.0, None));
-            let sent = send_text_html(
-                bot,
-                &ctx.metrics,
-                target,
-                &rules_guide_html(ctx.donate_url.as_deref()),
-                None,
-            )
-            .await?;
+            let sent = send_text_html(bot, &ctx.metrics, target, &rules_guide_html(), None).await?;
             schedule_service_cleanup(bot, ctx, target.chat_id, sent.id).await;
         }
         return Ok(());
@@ -4560,7 +4585,7 @@ async fn handle_my_chat_member_inner(
                 &ctx.metrics,
                 ChatTarget::from_db(update.chat.id.0, None),
                 GROUP_JOIN_WELCOME,
-                Some(welcome_keyboard(ctx.donate_url.as_deref())),
+                Some(welcome_keyboard(false, false)),
             )
             .await
         {
@@ -4595,8 +4620,16 @@ async fn handle_my_chat_member_inner(
     Ok(())
 }
 
-async fn register_scoped_commands(bot: &TgBot, metrics: &Metrics) {
-    let all = Command::bot_commands();
+fn registered_commands(stars_enabled: bool) -> Vec<BotCommand> {
+    Command::bot_commands()
+        .into_iter()
+        .filter(|c| !matches!(c.command.as_str(), "/buy" | "/donate") || stars_enabled)
+        .collect()
+}
+
+async fn register_scoped_commands(bot: &TgBot, ctx: &BotContext) {
+    let metrics = &ctx.metrics;
+    let all = registered_commands(ctx.monetization.stars_payments_enabled);
     let private_cmds: Vec<BotCommand> = all
         .iter()
         .filter(|c| {
@@ -4609,14 +4642,22 @@ async fn register_scoped_commands(bot: &TgBot, metrics: &Metrics) {
         .collect();
     let group_cmds: Vec<BotCommand> = all
         .iter()
-        .filter(|c| !matches!(c.command.as_str(), "/cleanup" | "/changelog_post"))
+        .filter(|c| {
+            !matches!(
+                c.command.as_str(),
+                "/cleanup" | "/changelog_post" | "/donate"
+            )
+        })
         .cloned()
         .collect();
 
     for (scope, cmds) in [
         (BotCommandScope::AllPrivateChats, private_cmds),
         (BotCommandScope::AllGroupChats, group_cmds),
-        (BotCommandScope::AllChatAdministrators, all),
+        (
+            BotCommandScope::AllChatAdministrators,
+            all.into_iter().filter(|c| c.command != "/donate").collect(),
+        ),
     ] {
         crate::v012::register_commands_ephemeral_fallback(bot, metrics, scope, cmds).await;
     }
@@ -4741,7 +4782,7 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
         }
     }
 
-    register_scoped_commands(&bot, &ctx.metrics).await;
+    register_scoped_commands(&bot, &ctx).await;
     let sweeper_handle = tokio::spawn(deadline_sweeper(bot.clone(), ctx.clone(), cancel.clone()));
     let announce_handle = tokio::spawn(announce_current_release(
         bot.clone(),
