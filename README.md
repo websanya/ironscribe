@@ -2,6 +2,10 @@
 
 [Русская версия](README.ru.md) | [Project page](https://websanya.github.io/ironscribe/)
 
+[![CI](https://github.com/websanya/ironscribe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/ironscribe/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/websanya/ironscribe)](https://github.com/websanya/ironscribe/releases/latest)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-green)](#security-and-licensing)
+
 Ironscribe is an open-source Telegram bot for asynchronous D&D 5e games. An AI Dungeon Master narrates scenes and plans adventures. The Rust engine rolls the dice, applies the rules, tracks turns and character sheets, and draws tactical maps.
 
 ## Why it exists
@@ -92,6 +96,10 @@ set -a && source .env && set +a
 - `crates/dnd-telemetry` serves OpenMetrics `/metrics`, zero-PII `GET /metrics.json`, `/healthz`, fail-closed `/admin/stats`, structured Loki JSON logs with `trace_id` (including `target="ironscribe::play"` funnel events), OTel traces, and Sentry reporting.
 - `crates/dnd-telegram` runs the throttled `teloxide` + `tg-raw` bot adapter, outbox delivery, deadline reminders, and sweeper.
 - `crates/dnd-app` ships the `ironscribe` binary (including `--migrate-only` and `--healthcheck`).
+
+---
+
+Support on [Boosty](https://boosty.to/websanya) helps cover the API calls I use to test narration and illustrations.
 
 ## Security and licensing
 
