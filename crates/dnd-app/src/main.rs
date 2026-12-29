@@ -341,13 +341,16 @@ impl Storage for InstrumentedStorage {
         scenario: &ScenarioGraph,
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
+        billing: dnd_storage::AdventureBilling,
     ) -> dnd_storage::Result<()> {
         let t0 = Instant::now();
         self.observe(
             "create_oneshot",
             t0,
             self.inner
-                .create_oneshot(campaign, hero, window, scenario, previous, replaced)
+                .create_oneshot(
+                    campaign, hero, window, scenario, previous, replaced, billing,
+                )
                 .await,
         )
     }

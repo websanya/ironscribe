@@ -1,6 +1,8 @@
 //! Storage layer for Ironscribe: interchangeable SQLite and PostgreSQL backends
 //! behind one async [`Storage`] trait.
 
+#[cfg(test)]
+mod credit_tests;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "sqlite")]
@@ -196,6 +198,24 @@ pub struct StarPaymentRecord {
     pub payload: String,
     pub refunded: bool,
     pub created_at_ms: u64,
+}
+
+impl StarPaymentRecord {
+    fn credit_grant(&self) -> (i32, i32) {
+        match self.product_kind.as_str() {
+            "evening_1" => (1, 0),
+            "evening_5" => (5, 0),
+            "saga_1" => (0, 1),
+            _ => (0, 0),
+        }
+    }
+}
+
+/// How to pay for a multi-act campaign at creation time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AdventureBilling {
+    Free,
+    SpendCredit,
 }
 
 /// Per-chat purchased multi-act adventure credits and optional patron timestamp.
@@ -434,6 +454,12 @@ pub enum StorageError {
     #[error("the current oneshot changed; check the current party before trying again")]
     OneshotChanged,
 
+    #[error("adventure credit no longer available")]
+    CreditUnavailable,
+
+    #[error("inconsistent adventure credit balance")]
+    CreditMismatch,
+
     #[error("value {0} out of range for storage")]
     OutOfRange(i128),
 
@@ -446,6 +472,7 @@ pub trait Storage: Send + Sync {
     async fn migrate(&self) -> Result<()>;
     async fn upsert_campaign(&self, campaign: &Campaign) -> Result<Campaign>;
     /// Persist the whole startup before making the new campaign visible.
+    #[allow(clippy::too_many_arguments)]
     async fn create_oneshot(
         &self,
         campaign: &Campaign,
@@ -454,6 +481,7 @@ pub trait Storage: Send + Sync {
         scenario: &dnd_domain::scenario::ScenarioGraph,
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
+        billing: AdventureBilling,
     ) -> Result<()>;
     async fn get_campaign(&self, id: &CampaignId) -> Result<Option<Campaign>>;
     async fn get_campaign_by_chat(&self, chat_id: i64) -> Result<Option<Campaign>>;

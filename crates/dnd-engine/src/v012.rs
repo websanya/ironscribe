@@ -759,26 +759,18 @@ impl TurnCoordinator {
         tone: CampaignTone,
         now_ms: u64,
     ) -> Result<(Campaign, ActionWindow), EngineError> {
-        let (mut campaign, window) = self
-            .start_oneshot_with_mode_and_tone(chat_id, thread_id, owner, preset, mode, tone, now_ms)
-            .await?;
-        if campaign_mode != CampaignMode::Oneshot {
-            campaign.settings.campaign_mode = campaign_mode;
-            campaign = self.storage.upsert_campaign(&campaign).await?;
-            let mut scenario = self.scenario_for_campaign(&campaign.id).await?;
-            scenario.mode = campaign_mode;
-            scenario.total_acts = campaign_mode.total_acts();
-            scenario.current_act = 1;
-            scenario.max_windows = campaign_mode.default_max_windows();
-            self.storage
-                .save_campaign_scenario(&campaign.id, &scenario)
-                .await?;
-            let proj = initial_projection(&scenario, &window.scene_id);
-            self.storage
-                .upsert_campaign_projection(&campaign.id, &proj, now_ms)
-                .await?;
-        }
-        Ok((campaign, window))
+        self.start_oneshot_with_billing(
+            chat_id,
+            thread_id,
+            owner,
+            preset,
+            mode,
+            campaign_mode,
+            tone,
+            dnd_storage::AdventureBilling::Free,
+            now_ms,
+        )
+        .await
     }
 
     async fn ensure_window_not_closing(&self, campaign_id: &CampaignId) -> Result<(), EngineError> {
@@ -1567,7 +1559,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(camp.settings.campaign_mode, CampaignMode::Evening);
-        assert_eq!(camp.version, 2);
+        assert_eq!(camp.version, 1);
+        let persisted = storage
+            .get_campaign_scenario(&camp.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.mode, CampaignMode::Evening);
+        assert_eq!(persisted.total_acts, CampaignMode::Evening.total_acts());
 
         coord
             .join_with_pregen(

@@ -1303,6 +1303,34 @@ impl TurnCoordinator {
         tone: dnd_domain::model::CampaignTone,
         now_ms: u64,
     ) -> Result<(Campaign, ActionWindow), EngineError> {
+        self.start_oneshot_with_billing(
+            chat_id,
+            thread_id,
+            owner,
+            preset,
+            mode,
+            dnd_domain::model::CampaignMode::Oneshot,
+            tone,
+            dnd_storage::AdventureBilling::Free,
+            now_ms,
+        )
+        .await
+    }
+
+    /// The credit decision is enforced when the campaign and its first window are saved.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_oneshot_with_billing(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i32>,
+        owner: UserId,
+        preset: WindowPreset,
+        mode: OneshotMode<'_>,
+        campaign_mode: dnd_domain::model::CampaignMode,
+        tone: dnd_domain::model::CampaignTone,
+        billing: dnd_storage::AdventureBilling,
+        now_ms: u64,
+    ) -> Result<(Campaign, ActionWindow), EngineError> {
         let _gen_guard = if matches!(mode, OneshotMode::Generated { .. }) {
             Some(self.acquire_generation_guard(chat_id)?)
         } else {
@@ -1320,13 +1348,19 @@ impl TurnCoordinator {
                 window: Box::new(window),
             });
         }
-        let scenario = match mode {
+        let mut scenario = match mode {
             OneshotMode::Starter => self.scenario.clone(),
             OneshotMode::Generated { theme } => {
                 self.generate_scenario_with_tone(chat_id, theme, tone)
                     .await?
             }
         };
+        scenario.mode = campaign_mode;
+        scenario.total_acts = campaign_mode.total_acts();
+        scenario.current_act = 1;
+        if campaign_mode != dnd_domain::model::CampaignMode::Oneshot {
+            scenario.max_windows = campaign_mode.default_max_windows();
+        }
         // Re-check latest campaign state after slow LLM generation to avoid TOCTOU.
         let latest_previous = if matches!(mode, OneshotMode::Generated { .. }) {
             let fresh = self.storage.get_campaign_by_chat(chat_id).await?;
@@ -1353,6 +1387,7 @@ impl TurnCoordinator {
                 latest_previous.as_ref(),
                 None,
                 tone,
+                billing,
             )
             .await;
         if matches!(
@@ -1453,13 +1488,16 @@ impl TurnCoordinator {
             return Err(EngineError::OneshotResolving);
         }
         // Generate & validate BEFORE mutating/closing the active campaign.
-        let scenario = match mode {
+        let mut scenario = match mode {
             OneshotMode::Starter => self.scenario.clone(),
             OneshotMode::Generated { theme } => {
                 self.generate_scenario_with_tone(chat_id, theme, tone)
                     .await?
             }
         };
+        scenario.mode = dnd_domain::model::CampaignMode::Oneshot;
+        scenario.total_acts = 1;
+        scenario.current_act = 1;
         // Re-verify active campaign and open window after LLM generation (avoid TOCTOU).
         let (fresh_current, fresh_window) = if matches!(mode, OneshotMode::Generated { .. }) {
             let fresh_c = self
@@ -1491,6 +1529,7 @@ impl TurnCoordinator {
             Some(&fresh_current),
             Some(&fresh_window),
             tone,
+            dnd_storage::AdventureBilling::Free,
         )
         .await
     }
@@ -1507,6 +1546,7 @@ impl TurnCoordinator {
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
         tone: dnd_domain::model::CampaignTone,
+        billing: dnd_storage::AdventureBilling,
     ) -> Result<(Campaign, ActionWindow), EngineError> {
         let start = scenario
             .scenes
@@ -1528,7 +1568,7 @@ impl TurnCoordinator {
                 locale: Locale::Ru,
                 show_en_terms_hint: false,
                 window_preset: preset,
-                campaign_mode: dnd_domain::model::CampaignMode::Oneshot,
+                campaign_mode: scenario.mode,
                 tone,
             },
             owner,
@@ -1565,7 +1605,9 @@ impl TurnCoordinator {
             reminded_before_deadline: false,
         };
         self.storage
-            .create_oneshot(&campaign, &hero, &window, scenario, previous, replaced)
+            .create_oneshot(
+                &campaign, &hero, &window, scenario, previous, replaced, billing,
+            )
             .await?;
         let init_proj = crate::v012::initial_projection(scenario, &start.id.0);
         let _ = self

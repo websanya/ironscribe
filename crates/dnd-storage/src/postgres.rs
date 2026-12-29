@@ -231,6 +231,57 @@ impl LlmUsageRow {
     }
 }
 
+async fn spend_credit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    chat_id: i64,
+    mode: CampaignMode,
+) -> Result<bool> {
+    let now = chrono::Utc::now().timestamp_millis();
+    let query = match mode {
+        CampaignMode::Oneshot => return Ok(true),
+        CampaignMode::Evening => {
+            "UPDATE chat_entitlements
+                    SET evening_credits = evening_credits - 1, updated_at_ms = $2
+                  WHERE chat_id = $1 AND evening_credits > 0"
+        }
+        CampaignMode::Saga => {
+            "UPDATE chat_entitlements
+                    SET saga_credits = saga_credits - 1, updated_at_ms = $2
+                  WHERE chat_id = $1 AND saga_credits > 0"
+        }
+    };
+    // Spend the oldest unrefunded purchase for this mode, in the same transaction as the balance.
+    let charge: Option<String> = sqlx::query_scalar(
+        "SELECT telegram_payment_charge_id FROM star_payments
+             WHERE chat_id = $1 AND credits_remaining > 0 AND NOT refunded
+               AND (product_kind = 'saga_1') = $2
+             ORDER BY created_at_ms, telegram_payment_charge_id LIMIT 1 FOR UPDATE",
+    )
+    .bind(chat_id)
+    .bind(mode == CampaignMode::Saga)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(charge) = charge else {
+        return Ok(false);
+    };
+    sqlx::query(
+        "UPDATE star_payments SET credits_remaining = credits_remaining - 1
+                     WHERE telegram_payment_charge_id = $1",
+    )
+    .bind(charge)
+    .execute(&mut **tx)
+    .await?;
+    let res = sqlx::query(query)
+        .bind(chat_id)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    if res.rows_affected() != 1 {
+        return Err(StorageError::CreditMismatch);
+    }
+    Ok(true)
+}
+
 #[async_trait]
 impl Storage for PostgresStorage {
     async fn migrate(&self) -> Result<()> {
@@ -343,6 +394,7 @@ impl Storage for PostgresStorage {
         scenario: &dnd_domain::scenario::ScenarioGraph,
         previous: Option<&Campaign>,
         replaced: Option<&ActionWindow>,
+        billing: crate::AdventureBilling,
     ) -> Result<()> {
         validate_create_oneshot(campaign, hero, window, previous, replaced)?;
         let mut window_open = window.clone();
@@ -366,6 +418,17 @@ impl Storage for PostgresStorage {
             != previous.map(|p| (p.id.0.as_str(), p.version))
         {
             return Err(StorageError::OneshotChanged);
+        }
+
+        if billing == crate::AdventureBilling::SpendCredit
+            && !spend_credit(
+                &mut tx,
+                campaign.telegram_chat_id,
+                campaign.settings.campaign_mode,
+            )
+            .await?
+        {
+            return Err(StorageError::CreditUnavailable);
         }
 
         if let Some(old) = replaced {
@@ -2716,32 +2779,46 @@ impl Storage for PostgresStorage {
 
     async fn record_star_payment_idempotent(&self, payment: &StarPaymentRecord) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        let charge_id = &payment.telegram_payment_charge_id;
+        // The payment row may not exist yet. Serialize both event orders by charge.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(charge_id)
+            .execute(&mut *tx)
+            .await?;
+        let early_refund =
+            sqlx::query("DELETE FROM star_pending_refunds WHERE telegram_payment_charge_id = $1")
+                .bind(charge_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                != 0;
+        let refunded = payment.refunded || early_refund;
+        let (evening_delta, saga_delta) = if refunded {
+            (0, 0)
+        } else {
+            payment.credit_grant()
+        };
         let res = sqlx::query(
             "INSERT INTO star_payments
-                (telegram_payment_charge_id, user_id, chat_id, product_kind, amount_xtr, payload, refunded, created_at_ms)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                (telegram_payment_charge_id, user_id, chat_id, product_kind, amount_xtr, payload, refunded, created_at_ms, credits_remaining)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (telegram_payment_charge_id) DO NOTHING",
         )
-        .bind(&payment.telegram_payment_charge_id)
+        .bind(charge_id)
         .bind(payment.user_id)
         .bind(payment.chat_id)
         .bind(&payment.product_kind)
         .bind(payment.amount_xtr)
         .bind(&payment.payload)
-        .bind(payment.refunded)
+        .bind(refunded)
         .bind(to_i64(payment.created_at_ms)?)
+        .bind(evening_delta + saga_delta)
         .execute(&mut *tx)
         .await?;
-        if res.rows_affected() == 0 {
+        if res.rows_affected() == 0 || refunded {
             tx.commit().await?;
             return Ok(false);
         }
-        let (evening_delta, saga_delta) = match payment.product_kind.as_str() {
-            "evening_1" => (1_i32, 0_i32),
-            "evening_5" => (5_i32, 0_i32),
-            "saga_1" => (0_i32, 1_i32),
-            _ => (0_i32, 0_i32),
-        };
         if evening_delta > 0 || saga_delta > 0 {
             sqlx::query(
                 "INSERT INTO chat_entitlements (chat_id, evening_credits, saga_credits, patron_until_ms, updated_at_ms)
@@ -2763,12 +2840,55 @@ impl Storage for PostgresStorage {
     }
 
     async fn mark_star_payment_refunded(&self, charge_id: &str) -> Result<()> {
-        sqlx::query(
-            "UPDATE star_payments SET refunded = TRUE WHERE telegram_payment_charge_id = $1",
+        let mut tx = self.pool.begin().await?;
+        // The payment row may not exist yet. Serialize both event orders by charge.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(charge_id)
+            .execute(&mut *tx)
+            .await?;
+        let payment: Option<(i64, String, i32, bool)> = sqlx::query_as(
+            "SELECT chat_id, product_kind, credits_remaining, refunded FROM star_payments
+             WHERE telegram_payment_charge_id = $1 FOR UPDATE",
         )
         .bind(charge_id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        if let Some((chat, kind, remaining, refunded)) = payment {
+            if !refunded {
+                sqlx::query(
+                    "UPDATE star_payments SET refunded = TRUE, credits_remaining = 0
+                             WHERE telegram_payment_charge_id = $1",
+                )
+                .bind(charge_id)
+                .execute(&mut *tx)
+                .await?;
+                if remaining > 0 {
+                    let saga = kind == "saga_1";
+                    let revoked = sqlx::query(
+                        "UPDATE chat_entitlements SET evening_credits = evening_credits - $2,
+                         saga_credits = saga_credits - $3, updated_at_ms = $4 WHERE chat_id = $1",
+                    )
+                    .bind(chat)
+                    .bind(if saga { 0 } else { remaining })
+                    .bind(if saga { remaining } else { 0 })
+                    .bind(chrono::Utc::now().timestamp_millis())
+                    .execute(&mut *tx)
+                    .await?;
+                    if revoked.rows_affected() != 1 {
+                        return Err(StorageError::CreditMismatch);
+                    }
+                }
+            }
+        } else {
+            sqlx::query(
+                "INSERT INTO star_pending_refunds (telegram_payment_charge_id)
+                         VALUES ($1) ON CONFLICT (telegram_payment_charge_id) DO NOTHING",
+            )
+            .bind(charge_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -2805,26 +2925,10 @@ impl Storage for PostgresStorage {
     }
 
     async fn consume_chat_credit(&self, chat_id: i64, mode: CampaignMode) -> Result<bool> {
-        let now = chrono::Utc::now().timestamp_millis();
-        let query = match mode {
-            CampaignMode::Oneshot => return Ok(true),
-            CampaignMode::Evening => {
-                "UPDATE chat_entitlements
-                    SET evening_credits = evening_credits - 1, updated_at_ms = $2
-                  WHERE chat_id = $1 AND evening_credits > 0"
-            }
-            CampaignMode::Saga => {
-                "UPDATE chat_entitlements
-                    SET saga_credits = saga_credits - 1, updated_at_ms = $2
-                  WHERE chat_id = $1 AND saga_credits > 0"
-            }
-        };
-        let res = sqlx::query(query)
-            .bind(chat_id)
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
-        Ok(res.rows_affected() == 1)
+        let mut tx = self.pool.begin().await?;
+        let spent = spend_credit(&mut tx, chat_id, mode).await?;
+        tx.commit().await?;
+        Ok(spent)
     }
 
     async fn count_chat_generated_oneshots_since(
@@ -3285,17 +3389,36 @@ mod tests {
             12,
         );
         let scenario = dnd_domain::scenario::starter_oneshot_ashen_dawn();
+        let credit = StarPaymentRecord {
+            telegram_payment_charge_id: uuid::Uuid::new_v4().to_string(),
+            user_id: 7,
+            chat_id,
+            product_kind: "evening_1".into(),
+            amount_xtr: 25,
+            payload: format!("v1:evening_1:{chat_id}:7"),
+            refunded: false,
+            created_at_ms: 100,
+        };
+        storage
+            .record_star_payment_idempotent(&credit)
+            .await
+            .unwrap();
+        let mut paid = next.clone();
+        paid.settings.campaign_mode = CampaignMode::Evening;
+        let mut paid_scenario = scenario.clone();
+        paid_scenario.mode = CampaignMode::Evening;
         let mut invalid_window = next_window.clone();
         invalid_window.deadline_ms = u64::MAX;
         assert!(matches!(
             storage
                 .create_oneshot(
-                    &next,
+                    &paid,
                     &hero,
                     &invalid_window,
-                    &scenario,
+                    &paid_scenario,
                     Some(&saved),
                     Some(&w1),
+                    crate::AdventureBilling::SpendCredit,
                 )
                 .await,
             Err(StorageError::OutOfRange(_))
@@ -3303,6 +3426,38 @@ mod tests {
         assert_eq!(
             storage.get_open_window(&cid).await.unwrap(),
             Some(w1.clone()),
+        );
+        assert!(storage.get_campaign(&next.id).await.unwrap().is_none());
+
+        assert_eq!(
+            storage
+                .get_chat_entitlements(chat_id)
+                .await
+                .unwrap()
+                .evening_credits,
+            1
+        );
+        storage
+            .mark_star_payment_refunded(&credit.telegram_payment_charge_id)
+            .await
+            .unwrap();
+        assert!(matches!(
+            storage
+                .create_oneshot(
+                    &paid,
+                    &hero,
+                    &next_window,
+                    &paid_scenario,
+                    Some(&saved),
+                    Some(&w1),
+                    crate::AdventureBilling::SpendCredit
+                )
+                .await,
+            Err(StorageError::CreditUnavailable)
+        ));
+        assert_eq!(
+            storage.get_open_window(&cid).await.unwrap(),
+            Some(w1.clone())
         );
         assert!(storage.get_campaign(&next.id).await.unwrap().is_none());
 
@@ -3314,6 +3469,7 @@ mod tests {
                 &scenario,
                 Some(&saved),
                 Some(&w1),
+                crate::AdventureBilling::Free,
             )
             .await
             .expect("replace campaign");

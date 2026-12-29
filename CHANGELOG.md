@@ -4,6 +4,24 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.1] - 2026-12-29
+
+### Для пользователей
+
+- В личке через /donate теперь можно оставить 10 или 25 Stars. Суммы 50, 100 и 250 Stars тоже доступны. Чаевые поступают на баланс бота и не дают игровых кредитов.
+- Если в боте включена продажа приключений, при возврате сгорают только неиспользованные кредиты из этой покупки.
+
+### For users
+
+- You can now tip 10 or 25 Stars in a private chat. The 50, 100 and 250 Star options are still available. Tips go to the bot balance and grant no credits.
+- If the bot sells adventures, a refund cancels only the unused credits from that purchase.
+
+### Changed
+
+- Track unused Evening and Saga credits by payment. Spend the oldest credits for each mode first. Remember refunds even when they arrive before the corresponding payment.
+- Save the adventure and spend its credit in a single transaction. If a refund removes the last credit during generation, the adventure cannot start.
+- Migration 0017 reconstructs earlier spending from the chat balance in purchase order on SQLite and PostgreSQL.
+
 ## [0.19.0] - 2026-12-29
 
 ### Для пользователей

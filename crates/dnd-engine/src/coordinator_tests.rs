@@ -52,6 +52,59 @@ async fn oneshot_test_coordinator() -> TurnCoordinator {
 }
 
 #[tokio::test]
+async fn paid_start_cannot_commit_after_the_last_credit_is_refunded() {
+    use dnd_domain::model::{CampaignMode, CampaignTone};
+    use dnd_storage::{AdventureBilling, StarPaymentRecord};
+    let coordinator = oneshot_test_coordinator().await;
+    let db = &coordinator.storage;
+    let chat = -567;
+    let mut payment = StarPaymentRecord {
+        telegram_payment_charge_id: "original".into(),
+        user_id: 7,
+        chat_id: chat,
+        product_kind: "saga_1".into(),
+        amount_xtr: 75,
+        payload: "v1:saga_1:-567:7".into(),
+        refunded: false,
+        created_at_ms: 10,
+    };
+    db.record_star_payment_idempotent(&payment).await.unwrap();
+    let mut scenario = starter_oneshot_ashen_dawn();
+    scenario.mode = CampaignMode::Saga;
+    scenario.total_acts = CampaignMode::Saga.total_acts();
+    let start = || {
+        coordinator.create_oneshot(
+            chat,
+            None,
+            UserId(7),
+            WindowPreset::Standard12h,
+            &scenario,
+            1000,
+            None,
+            None,
+            CampaignTone::Classic,
+            AdventureBilling::SpendCredit,
+        )
+    };
+    db.mark_star_payment_refunded("original").await.unwrap();
+    assert!(matches!(
+        start().await,
+        Err(EngineError::Storage(StorageError::CreditUnavailable))
+    ));
+    assert!(db.get_campaign_by_chat(chat).await.unwrap().is_none());
+    payment.telegram_payment_charge_id = "second".into();
+    db.record_star_payment_idempotent(&payment).await.unwrap();
+    let (campaign, _) = start().await.unwrap();
+    assert_eq!(campaign.settings.campaign_mode, CampaignMode::Saga);
+    assert_eq!(
+        db.get_chat_entitlements(chat).await.unwrap().saga_credits,
+        0
+    );
+    db.mark_star_payment_refunded("second").await.unwrap();
+    assert!(db.get_open_window(&campaign.id).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn concurrent_launches_keep_the_active_window_across_topics() {
     let coordinator = oneshot_test_coordinator().await;
     let preset = WindowPreset::LiveEvening15m;
@@ -2443,6 +2496,7 @@ async fn live_llm_generate_scenario_smoke() {
                 prev.as_ref(),
                 prev_win.as_ref(),
                 dnd_domain::model::CampaignTone::Classic,
+                dnd_storage::AdventureBilling::Free,
             )
             .await
             .expect("persist generated scenario");
