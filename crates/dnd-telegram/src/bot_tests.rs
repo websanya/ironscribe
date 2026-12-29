@@ -596,17 +596,22 @@ fn parse_join_archetype_recognizes_ru_and_en() {
 
 #[test]
 fn payment_help_and_refunds_remain_available_when_stars_are_disabled() {
-    let commands = registered_commands(false);
+    let commands = registered_commands(false, false);
     for name in ["/paysupport", "/refund", "/terms"] {
         assert!(commands.iter().any(|c| c.command == name), "{name}");
     }
     for name in ["/buy", "/donate"] {
         assert!(!commands.iter().any(|c| c.command == name), "{name}");
         assert!(
-            registered_commands(true).iter().any(|c| c.command == name),
+            registered_commands(true, true)
+                .iter()
+                .any(|c| c.command == name),
             "{name}"
         );
     }
+    let tips = registered_commands(true, false);
+    assert!(tips.iter().any(|c| c.command == "/donate"));
+    assert!(!tips.iter().any(|c| c.command == "/buy"));
     assert!(!crate::v012::TERMS_TEXT.contains("/donate"));
 }
 

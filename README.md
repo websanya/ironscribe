@@ -28,7 +28,7 @@ Ironscribe keeps Telegram Group Privacy enabled so players discuss plans freely 
 - Optional disabled-by-default Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption with SSRF protection).
 - Dual storage backends for SQLite (dual-pool WAL + FTS5) and PostgreSQL 19 (JSONB + GIN), plus dual-stack observability (`/metrics` OpenMetrics with the privacy-safe `ironscribe_play_*` play funnel, zero-PII `GET /metrics.json` for Zabbix or HTTP JSON agents, flat JSON logs for Loki including the `ironscribe::play` funnel, test-chat marking via `TEST_CHAT_IDS` with `is_test` and organic business stats, Grafana panels for `p90` latency, `/healthz`, fail-closed `/admin/stats`, OTLP traces for Tempo, GlitchTip/Sentry, and Grafana dashboards in `deploy/grafana/`).
 
-## Non-goals in v0.18.0
+## Non-goals in v0.19.0
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription.
@@ -81,7 +81,9 @@ set -a && source .env && set +a
 - `/illustrations [on|off|default]` opts this chat in or out of scene covers (group admins in groups, any member in DMs). `default` is on for `LIVE_ILLUSTRATED_CHAT_IDS` (groups and DMs) and `ILLUSTRATED_CHAT_IDS` (groups only), and off everywhere else. Background AI covers need both `LIVE_ILLUSTRATED_CHAT_IDS` and `LLM_MODEL_IMAGE`; without the model, those chats get reviewed local covers. Up to 4 covers per adventure, works with `/brief on`.
 - `/topic` binds the active party to the current Forum Topic.
 - `/tags on|off` enables or disables opt-in role tags for group members and restores prior tags after the finale (group admins; requires the tag-management permission for the bot).
-- In a private chat, `/donate` lets you tip the game master. Use `/buy` to buy adventure credits for the current chat. Stars payments are off by default. See `/terms` and `/paysupport` for payment help. Admins can issue refunds with `/refund`. The bot ignores the legacy `DONATE_URL` setting and `--donate-url` flag.
+- In a private chat, `/donate` lets you tip the game master. See `/terms` and `/paysupport` for payment help. The bot ignores the legacy `DONATE_URL` setting and `--donate-url` flag.
+- Stars are disabled by default. To accept tips, set `STARS_PAYMENTS_ENABLED=true`, `STARS_TIPS_ONLY=true`, a positive `BOT_OWNER_USER_ID` and a public `STARS_SUPPORT_USERNAME` without @. Only the specified user can issue `/refund` in private chat. Keep both contact settings after disabling new payments.
+- With Stars enabled and `STARS_TIPS_ONLY=false` (the default), Evening and Saga require credits. Use `/buy` to purchase credits for the current chat. The bot checks Telegram history for missed payments and refunds.
 - `/byok` stores an encrypted per-chat LLM key (`XChaCha20-Poly1305`) in private DMs only with SSRF protection (disabled by default).
 - `/changelog`, `/changelog_post`, and `/changelog_status` show recent release notes and toggle release announcements.
 

@@ -1175,7 +1175,7 @@ async fn cmd_info_and_settings(
                 welcome,
                 Some(welcome_keyboard(
                     is_private && ctx.monetization.stars_payments_enabled,
-                    is_private && ctx.monetization.stars_payments_enabled,
+                    is_private && ctx.monetization.purchases_enabled(),
                 )),
             )
             .await?;
@@ -1718,12 +1718,12 @@ async fn send_purchase_menu(
     ctx: &BotContext,
     target: ChatTarget,
 ) -> ResponseResult<()> {
-    if ctx.monetization.stars_payments_enabled {
+    if ctx.monetization.purchases_enabled() {
         send_text_html(
             bot,
             &ctx.metrics,
             target,
-            "<b>Купить приключение</b>\n\nКредиты начисляются этому чату.",
+            "<b>Купить приключение</b>\n\nКредиты начисляются этому чату. Прочитайте /terms. Выбирая пакет, вы принимаете условия. Оплату нужно отдельно подтвердить в Telegram.",
             Some(crate::v012::stars_purchase_keyboard()),
         )
         .await?;
@@ -1746,7 +1746,7 @@ async fn send_support_menu(
 ) -> ResponseResult<()> {
     let enabled = ctx.monetization.stars_payments_enabled;
     let text = if enabled {
-        "<b>Поддержать мастера</b>\n\nДобровольные чаевые не дают игровых преимуществ."
+        "<b>Поддержать мастера</b>\n\nРазовые чаевые не дают игровых преимуществ. Прочитайте /terms. Нажимая на сумму, вы принимаете условия. Оплату нужно отдельно подтвердить в Telegram."
     } else {
         "Поддержка сейчас недоступна."
     };
@@ -1766,7 +1766,6 @@ async fn cmd_monetization_and_tags(
     let storage = env.storage;
     let target = env.target;
     let chat = env.chat;
-    let chat_id = env.chat_id;
     let user = env.user;
     let is_private = env.is_private;
     match cmd {
@@ -1793,7 +1792,7 @@ async fn cmd_monetization_and_tags(
                 bot,
                 &ctx.metrics,
                 target,
-                crate::v012::PAYSUPPORT_TEXT,
+                &crate::v012::paysupport_text(ctx.monetization.stars_support_username.as_deref()),
                 None,
             )
             .await?;
@@ -1825,8 +1824,8 @@ async fn cmd_monetization_and_tags(
                 &ctx.metrics,
                 storage,
                 target,
-                chat_id,
-                ctx.monetization.admin_owner_chat_id,
+                env.msg,
+                ctx.monetization.bot_owner_user_id,
                 &raw_args,
             ))
             .await?;
@@ -3210,7 +3209,7 @@ async fn handle_v012_callback(
     }
     if let Some(product_id) = data.strip_prefix(CB_PREFIX_PAY) {
         let _ = bot.answer_callback_query(q.id.clone()).send().await;
-        if ctx.monetization.stars_payments_enabled
+        if ctx.monetization.allows_product(product_id)
             && let Some(msg) = q.message.as_ref()
             && let Err(err) = crate::v012::send_stars_invoice(
                 bot,
@@ -3461,7 +3460,7 @@ async fn handle_v012_callback(
                             dnd_telemetry::InputSourceLabel::Callback,
                             dnd_telemetry::PlayEventLabel::CampaignStarted,
                         );
-                        if bg_ctx.monetization.stars_payments_enabled
+                        if bg_ctx.monetization.purchases_enabled()
                             && matches!(
                                 c_mode,
                                 dnd_domain::model::CampaignMode::Evening
@@ -4620,16 +4619,23 @@ async fn handle_my_chat_member_inner(
     Ok(())
 }
 
-fn registered_commands(stars_enabled: bool) -> Vec<BotCommand> {
+fn registered_commands(stars_enabled: bool, purchases_enabled: bool) -> Vec<BotCommand> {
     Command::bot_commands()
         .into_iter()
-        .filter(|c| !matches!(c.command.as_str(), "/buy" | "/donate") || stars_enabled)
+        .filter(|c| match c.command.as_str() {
+            "/buy" => purchases_enabled,
+            "/donate" => stars_enabled,
+            _ => true,
+        })
         .collect()
 }
 
 async fn register_scoped_commands(bot: &TgBot, ctx: &BotContext) {
     let metrics = &ctx.metrics;
-    let all = registered_commands(ctx.monetization.stars_payments_enabled);
+    let all = registered_commands(
+        ctx.monetization.stars_payments_enabled,
+        ctx.monetization.purchases_enabled(),
+    );
     let private_cmds: Vec<BotCommand> = all
         .iter()
         .filter(|c| {
@@ -4645,7 +4651,7 @@ async fn register_scoped_commands(bot: &TgBot, ctx: &BotContext) {
         .filter(|c| {
             !matches!(
                 c.command.as_str(),
-                "/cleanup" | "/changelog_post" | "/donate"
+                "/cleanup" | "/changelog_post" | "/donate" | "/refund"
             )
         })
         .cloned()
@@ -4656,7 +4662,9 @@ async fn register_scoped_commands(bot: &TgBot, ctx: &BotContext) {
         (BotCommandScope::AllGroupChats, group_cmds),
         (
             BotCommandScope::AllChatAdministrators,
-            all.into_iter().filter(|c| c.command != "/donate").collect(),
+            all.into_iter()
+                .filter(|c| !matches!(c.command.as_str(), "/donate" | "/refund"))
+                .collect(),
         ),
     ] {
         crate::v012::register_commands_ephemeral_fallback(bot, metrics, scope, cmds).await;
@@ -4668,8 +4676,7 @@ async fn handle_pre_checkout_query(
     q: teloxide::types::PreCheckoutQuery,
     ctx: Arc<BotContext>,
 ) -> ResponseResult<()> {
-    crate::v012::handle_pre_checkout_query_impl(bot, q, ctx.monetization.stars_payments_enabled)
-        .await
+    crate::v012::handle_pre_checkout_query_impl(bot, q, &ctx.monetization).await
 }
 
 fn handle_successful_payment(
@@ -4783,6 +4790,13 @@ pub async fn run_polling(bot: TgBot, ctx: Arc<BotContext>, cancel: CancellationT
     }
 
     register_scoped_commands(&bot, &ctx).await;
+    if ctx.monetization.stars_payments_enabled || ctx.monetization.bot_owner_user_id.is_some() {
+        ctx.tasks.spawn(crate::v012::reconcile_stars(
+            bot.clone(),
+            ctx.coordinator.storage.clone(),
+            ctx.tasks.cancel_token(),
+        ));
+    }
     let sweeper_handle = tokio::spawn(deadline_sweeper(bot.clone(), ctx.clone(), cancel.clone()));
     let announce_handle = tokio::spawn(announce_current_release(
         bot.clone(),

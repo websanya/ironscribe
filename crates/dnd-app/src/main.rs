@@ -206,6 +206,18 @@ struct Cli {
     #[arg(long, env = "STARS_PAYMENTS_ENABLED", default_value_t = false)]
     stars_payments_enabled: bool,
 
+    /// Accept voluntary tips without requiring adventure credits.
+    #[arg(long, env = "STARS_TIPS_ONLY", default_value_t = false)]
+    stars_tips_only: bool,
+
+    /// Telegram user authorized to issue refunds in private chat.
+    #[arg(long, env = "BOT_OWNER_USER_ID")]
+    bot_owner_user_id: Option<i64>,
+
+    /// Public Telegram username for payment questions, without @.
+    #[arg(long, env = "STARS_SUPPORT_USERNAME")]
+    stars_support_username: Option<String>,
+
     /// Enable private-DM `/byok` user API key overrides (disabled by default)
     #[arg(long, env = "BYOK_ENABLED", default_value_t = false)]
     byok_enabled: bool,
@@ -1815,7 +1827,9 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
         byok_cipher,
         free_weekly_generated_oneshots: cli.free_weekly_generated_oneshots,
         global_daily_budget_usd_micros: cli.global_daily_budget_usd_micros,
-        admin_owner_chat_id: cli.admin_alert_chat_id,
+        bot_owner_user_id: cli.bot_owner_user_id,
+        stars_support_username: cli.stars_support_username.clone(),
+        stars_tips_only: cli.stars_tips_only,
     };
 
     let normalized_dm_effort = cli
@@ -1940,6 +1954,18 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
 
+    if cli.stars_payments_enabled {
+        anyhow::ensure!(
+            cli.bot_owner_user_id.is_some_and(|id| id > 0),
+            "Stars requires a positive BOT_OWNER_USER_ID for refunds"
+        );
+        anyhow::ensure!(
+            cli.stars_support_username
+                .as_deref()
+                .is_some_and(dnd_telegram::v012::valid_support_username),
+            "Stars requires a public STARS_SUPPORT_USERNAME without @"
+        );
+    }
     let version = env!("CARGO_PKG_VERSION").to_owned();
     // Initialize Sentry and OTel synchronously BEFORE starting the Tokio runtime.
     let telemetry_guard = init_telemetry(&TelemetryConfig {

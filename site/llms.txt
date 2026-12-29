@@ -6,7 +6,7 @@
 
 Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github.com/websanya/ironscribe`), unrelated to commercial transcription services or similarly named fantasy novels. Original idea by Nikita Tarasov (e1ementar); landing design by Dmitrii Kopenkin (kopenkinda); contributors include Nikita Tarasov and Dmitrii Kopenkin.
 
-### Verified facts (v0.18.0, 2026-12-26)
+### Verified facts (v0.19.0, 2026-12-29)
 
 - Workspace written in Rust with `#![forbid(unsafe_code)]`, dual-licensed MIT or Apache-2.0.
 - Storage supports SQLite (WAL + FTS5) and PostgreSQL 19 (JSONB + GIN full-text search).
@@ -24,10 +24,10 @@ Ironscribe is an open-source Rust Telegram bot for tabletop D&D 5e play (`github
 - Test chats marked via `TEST_CHAT_IDS` (or `--test-chat-ids`) are flagged `is_test` and excluded from `organic_*` business stats.
 - `/start` and `/new_oneshot` offer instant starter buttons that launch a ready-made oneshot with no generation wait; pressing one while a campaign is active redirects to the current scene instead of starting a duplicate.
 - In groups, a non-member who replies to an active turn or taps a scene button receives a join card queued for `/cleanup` (45s per-chat cooldown), and paused members see a `/resume` hint.
-- Optional Telegram Stars (`XTR` via `/donate`, `/paysupport`, `/terms`, admin `/refund`) and private-DM `/byok` (`XChaCha20-Poly1305` encryption, SSRF guard) ship disabled by default.
+- Optional Telegram Stars are disabled by default. Operators can enable private tips through `/donate` with or without selling adventure credits through `/buy`. Payment support and private operator refunds remain available. Private-DM `/byok` is separately disabled by default.
 - Telegram Group Privacy stays enabled; players act by replying directly to scenes in groups (or in DMs) and see stakes before rolling, or tap a preset scene button for an instant roll. Paused members never stall the turn.
 
-### Non-goals in v0.18.0
+### Non-goals in v0.19.0
 
 - No Telegram Mini App UI yet.
 - No voice-to-text transcription.

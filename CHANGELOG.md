@@ -4,6 +4,28 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-29
+
+### Для пользователей
+
+- В личном меню и после финала личной игры можно оставить мастеру чаевые. Это разовая поддержка без игровых преимуществ. Сумму нужно подтвердить в Telegram.
+- Вопросы по платежам и возвратам можно задать оператору через личку. Контакт есть в /paysupport.
+- На странице проекта у книги ночью появляются крылья летучей мыши.
+
+### For users
+
+- You can tip the game master from the private menu or after a private adventure ends. A one-time tip gives no game benefits. Telegram asks you to confirm the amount.
+- Use /paysupport for the operator's contact details and refund requests.
+- The book on the project page grows bat wings at night.
+
+### Changed
+
+- Offer 50, 100 or 250 Stars as private tips. Set `STARS_TIPS_ONLY=true` to keep Evening and Saga playable without purchasing credits. Full mode retains group purchases through `/buy`.
+- Stars are off by default. Operators enabling `STARS_PAYMENTS_ENABLED` must set a positive `BOT_OWNER_USER_ID` and a public `STARS_SUPPORT_USERNAME` without @. Only that user can issue refunds in private chat. The alert group has no refund privileges.
+- Reconcile missed payments and refunds with Telegram transaction history. Keep payment identifiers out of support replies and logs.
+- The bot ignores the legacy `DONATE_URL` setting and `--donate-url` flag. External support links no longer appear in the bot (#117).
+- Update the landing page night scene and check JavaScript modules in CI.
+
 ## [0.18.0] - 2026-12-26
 
 ### Для пользователей
