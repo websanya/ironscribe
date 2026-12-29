@@ -2,6 +2,7 @@
 """Run Ironscribe playtests and render local reports."""
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime
 from html import escape
 import json
@@ -12,6 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+from playtest_fixture import fixture_settings
+from playtest_telegram import record_telegram, render_telegram
 
 ROOT = Path(__file__).resolve().parents[1]
 CAMPAIGNS = {"oneshot": 1, "evening": 2, "saga": 3}
@@ -34,6 +38,13 @@ a { color:#165749 }
 nav,section { background:#fffdf8; padding:1rem 1.4rem; border:1px solid #dcd5c7;
               border-radius:.7rem; margin:1rem 0 }
 nav ul { padding-left:1.3rem; columns:2 16rem }
+kbd { display:inline-block; padding:.1rem .5rem; border:1px solid #dcd5c7; border-radius:.4rem }
+kbd[data-style=primary] { background:#e4effa }
+kbd[data-style=success] { background:#daeee2 }
+kbd[data-style=danger] { background:#f7dede }
+.telegram-step { background:#f3f6f7; border-radius:.5rem; padding:.5rem; margin:.5rem 0 }
+.telegram-message { background:#fff; border-radius:.5rem; padding:.5rem .75rem; margin:.35rem 0 }
+.telegram-event { color:#454e56; font-size:.9em }
 article { border-top:1px solid #e8dfd1; padding:.7rem 0 }
 p { white-space:pre-wrap; overflow-wrap:anywhere; margin:.35rem 0 0 }
 img { max-width:100%; height:auto; border-radius:.5rem }
@@ -48,9 +59,10 @@ def parse_args():
     parser.add_argument("--tone", choices=("classic", "grim", "brutal"), default="classic")
     parser.add_argument("--theme")
     parser.add_argument("--window", choices=PRESETS, default="12h")
-    parser.add_argument("--players", type=int, choices=(2, 3), default=2)
+    parser.add_argument("--players", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--resolve", choices=("ready", "deadline"), default="ready")
     parser.add_argument("--timeout", type=int, default=900, help="seconds per campaign")
+    parser.add_argument("--fixture", action="store_true", help="use fixed responses without an external LLM")
     parser.add_argument("--render", type=Path, help="rebuild reports in an existing batch")
     args = parser.parse_args()
     args.campaign = list(dict.fromkeys(args.campaign.split(",")))
@@ -58,6 +70,8 @@ def parse_args():
         parser.error("--campaign requires oneshot, evening or saga (comma-separated)")
     if args.theme is not None and args.scenario != "generated":
         parser.error("--theme requires --scenario generated")
+    if args.fixture and args.scenario != "starter":
+        parser.error("--fixture requires --scenario starter")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     return args
@@ -106,13 +120,13 @@ def build_driver():
         "cargo.exe" if os.name == "nt" else "cargo"
     )
     build = subprocess.run(
-        [cargo, "build", "--locked", "-p", "dnd-engine", "--example", "playtest",
+        [cargo, "build", "--locked", "-p", "dnd-telegram", "--example", "telegram-playtest",
          "--message-format=json-render-diagnostics"],
         cwd=ROOT, stdout=subprocess.PIPE, text=True, encoding="utf-8", check=True,
     )
     for line in build.stdout.splitlines():
         message = json.loads(line)
-        if message.get("target", {}).get("name") == "playtest" and message.get("executable"):
+        if message.get("target", {}).get("name") == "telegram-playtest" and message.get("executable"):
             return Path(message["executable"]).resolve()
     raise ValueError("Cargo не вернул путь к программе плейтеста")
 
@@ -130,10 +144,11 @@ def run_mode(driver, directory, args, mode, settings):
     redact = [settings[key] for key in ("LLM_API_KEY", "LLM_BASE_URL", "HTTP_PROXY") if settings.get(key)]
     failure = None
     try:
-        with log.open("wb") as stream, stderr_path.open("wb") as errstream:
+        with (log.open("wb") as stream, stderr_path.open("wb") as errstream,
+              record_telegram(directory) as (bot_api, telegram)):
             try:
                 result = subprocess.run(
-                    [driver], cwd=directory, env={**env, **settings}, input=json.dumps(options).encode(),
+                    [driver], cwd=directory, env={**env, **settings, "PLAYTEST_BOT_API": bot_api}, input=json.dumps(options).encode(),
                     stdout=stream, stderr=errstream, timeout=args.timeout, check=False,
                 )
                 if result.returncode:
@@ -182,7 +197,7 @@ def run_mode(driver, directory, args, mode, settings):
     if not finish and not error:
         error = "Кампания остановилась без финала."
     data = {"version": 1, "config": {**options, "window": args.window, "scenario": args.scenario},
-            "error": error, "entries": entries}
+            "error": error, "entries": entries, "telegram": redact_value(telegram)}
     (directory / "run.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     log.unlink()
     return data
@@ -233,7 +248,7 @@ def entry_text(entry):
         changes = [*entry["rolls"], *entry["changes"]]
         if entry["next_act"]:
             changes.append(f"Переход в акт {entry['next_act']}")
-        return "\n".join(filter(None, [entry["text"], *changes, f"Следующая сцена: {entry['next_scene']}"]))
+        return "\n".join(filter(None, [entry["text"], *changes, f"Следующая сцена: {entry['next_scene']}" if entry["next_scene"] else ""]))
     return entry.get("text", "")
 
 
@@ -276,9 +291,13 @@ def render_run(directory, data):
             if detail:
                 timeline.append(f"<article><strong>{escape(label)}</strong><p>{escape(detail)}</p></article>")
                 markdown.append(f"**{escape_md(label)}**\n\n{escape_md(detail)}")
+    if "telegram" in data:
+        markdown.append("[Переписка Telegram](report.html)")
+        html.append("<section><h2>Telegram</h2>" + render_telegram(data["telegram"], config["players"]) + "</section>")
+        html.append("<details><summary>Диагностика плейтеста</summary>")
     if nav:
         html.append("<nav aria-label='Ходы'><ul>" + "".join(nav) + "</ul></nav>")
-    (directory / "report.html").write_text(document(mode, "".join(html + timeline + ["</section>"])), encoding="utf-8")
+    (directory / "report.html").write_text(document(mode, "".join(html + timeline + ["</section>", "</details>" if "telegram" in data else ""])), encoding="utf-8")
     (directory / "report.md").write_text("\n\n".join(markdown) + "\n", encoding="utf-8")
 
 
@@ -308,18 +327,19 @@ def main():
     if args.render:
         render_batch(args.render)
         return 0
-    settings = local_settings()
+    setup = fixture_settings() if args.fixture else nullcontext(local_settings())
     driver = build_driver()
     base = ROOT / ".dev-data" / "playtests"
     base.mkdir(parents=True, exist_ok=True)
     batch = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y-%m-%d_%H%M%S_"), dir=base))
     failed = False
-    for mode in args.campaign:
-        print(f"Играем {mode}…", flush=True)
-        data = run_mode(driver, batch / mode, args, mode, settings)
-        print(f"{mode} · {summary(data)}", flush=True)
-        failed |= data["error"] is not None
-        render_batch(batch)
+    with setup as settings:
+        for mode in args.campaign:
+            print(f"Играем {mode}…", flush=True)
+            data = run_mode(driver, batch / mode, args, mode, settings)
+            print(f"{mode} · {summary(data)}", flush=True)
+            failed |= data["error"] is not None
+            render_batch(batch)
     return int(failed)
 
 
