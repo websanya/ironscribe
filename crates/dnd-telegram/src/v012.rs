@@ -1017,6 +1017,62 @@ async fn reconcile_page(
     scan.apply(storage.as_ref(), &history.transactions).await
 }
 
+pub(crate) async fn deliver_tip_alert(
+    bot: &TgBot,
+    storage: &dyn Storage,
+    owner: i64,
+) -> Result<bool, ()> {
+    if owner <= 0 {
+        return Ok(false);
+    }
+    let now = i64::try_from(crate::bot::now_ms()).map_err(|_| ())?;
+    let until = now + 90_000;
+    let Some((charge, amount, refunded)) =
+        storage.claim_tip_alert(now, until).await.map_err(|_| ())?
+    else {
+        return Ok(false);
+    };
+    let reference = dnd_storage::tip_reference(&charge);
+    let status = if refunded {
+        " · уже возвращены"
+    } else {
+        ""
+    };
+    let text = format!("Ironscribe получил чаевые · {amount} ⭐{status}\nОперация {reference}");
+    bot.send_message(ChatId(owner), text)
+        .await
+        .map_err(|_| ())?;
+    storage
+        .finish_tip_alert(&charge, until)
+        .await
+        .map_err(|_| ())?;
+    Ok(true)
+}
+
+pub(crate) async fn notify_tips(
+    bot: TgBot,
+    storage: Arc<dyn Storage>,
+    owner: i64,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    use std::time::Duration;
+    while !shutdown.is_cancelled() {
+        let attempt = deliver_tip_alert(&bot, storage.as_ref(), owner);
+        let delay = match tokio::time::timeout(Duration::from_secs(20), attempt).await {
+            Ok(Ok(true)) => 1,
+            Ok(Ok(false)) => 5,
+            _ => {
+                tracing::warn!("Owner tip alert failed, retrying after lease expiry");
+                60
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_secs(delay)) => {}
+        }
+    }
+}
+
 pub(crate) async fn reconcile_stars(
     bot: TgBot,
     storage: Arc<dyn Storage>,

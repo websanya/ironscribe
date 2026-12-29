@@ -4,6 +4,21 @@ All notable changes to Ironscribe are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.2] - 2026-12-29
+
+### Для пользователей
+
+- После каждого доната Ironscribe отправляет владельцу бота личное сообщение с суммой чаевых и коротким номером операции. Бот укажет возврат, если уже успел его учесть. Данных плательщика в нем нет.
+
+### For users
+
+- Ironscribe sends the bot owner a private message with the tip amount and a short transaction reference. The message includes any refund already recorded by the bot and omits payer details.
+
+### Changed
+
+- Migration 0018 keeps pending alerts across restarts. Payments already recorded before the upgrade stay silent.
+- Tips recovered from Telegram history use the same notification as live payments. A retry can repeat an alert if Telegram accepted the message but the bot could not save the confirmation.
+
 ## [0.19.1] - 2026-12-29
 
 ### Для пользователей

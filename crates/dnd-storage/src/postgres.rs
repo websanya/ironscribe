@@ -2777,6 +2777,47 @@ impl Storage for PostgresStorage {
         Ok(())
     }
 
+    async fn claim_tip_alert(
+        &self,
+        now_ms: i64,
+        until_ms: i64,
+    ) -> Result<Option<(String, i32, bool)>> {
+        let row = sqlx::query_as::<_, (String, i32, bool)>(
+            "UPDATE star_payments
+                SET tip_alert_after_ms = $1
+              WHERE telegram_payment_charge_id = (
+                    SELECT telegram_payment_charge_id
+                      FROM star_payments
+                     WHERE tip_alert_after_ms IS NOT NULL
+                       AND tip_alert_after_ms <= $2
+                     ORDER BY tip_alert_after_ms
+                     LIMIT 1
+                )
+                AND tip_alert_after_ms IS NOT NULL
+                AND tip_alert_after_ms <= $2
+              RETURNING telegram_payment_charge_id, amount_xtr, refunded",
+        )
+        .bind(until_ms)
+        .bind(now_ms)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn finish_tip_alert(&self, charge_id: &str, until_ms: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE star_payments
+                SET tip_alert_after_ms = NULL
+              WHERE telegram_payment_charge_id = $1
+                AND tip_alert_after_ms = $2",
+        )
+        .bind(charge_id)
+        .bind(until_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn record_star_payment_idempotent(&self, payment: &StarPaymentRecord) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let charge_id = &payment.telegram_payment_charge_id;
@@ -2800,8 +2841,8 @@ impl Storage for PostgresStorage {
         };
         let res = sqlx::query(
             "INSERT INTO star_payments
-                (telegram_payment_charge_id, user_id, chat_id, product_kind, amount_xtr, payload, refunded, created_at_ms, credits_remaining)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                (telegram_payment_charge_id, user_id, chat_id, product_kind, amount_xtr, payload, refunded, created_at_ms, credits_remaining, tip_alert_after_ms)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (telegram_payment_charge_id) DO NOTHING",
         )
         .bind(charge_id)
@@ -2813,6 +2854,7 @@ impl Storage for PostgresStorage {
         .bind(refunded)
         .bind(to_i64(payment.created_at_ms)?)
         .bind(evening_delta + saga_delta)
+        .bind(payment.product_kind.starts_with("tip_").then_some(0_i64))
         .execute(&mut *tx)
         .await?;
         if res.rows_affected() == 0 || refunded {
