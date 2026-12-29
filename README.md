@@ -81,7 +81,7 @@ set -a && source .env && set +a
 - `/illustrations [on|off|default]` opts this chat in or out of scene covers (group admins in groups, any member in DMs). `default` is on for `LIVE_ILLUSTRATED_CHAT_IDS` (groups and DMs) and `ILLUSTRATED_CHAT_IDS` (groups only), and off everywhere else. Background AI covers need both `LIVE_ILLUSTRATED_CHAT_IDS` and `LLM_MODEL_IMAGE`; without the model, those chats get reviewed local covers. Up to 4 covers per adventure, works with `/brief on`.
 - `/topic` binds the active party to the current Forum Topic.
 - `/tags on|off` enables or disables opt-in role tags for group members and restores prior tags after the finale (group admins; requires the tag-management permission for the bot).
-- `/donate`, `/paysupport`, and `/terms` cover optional Telegram Stars (`XTR`) support, payment help, and terms; `/refund` handles admin refunds (all disabled by default).
+- In a private chat, `/donate` lets you tip the game master. Use `/buy` to buy adventure credits for the current chat. Stars payments are off by default. See `/terms` and `/paysupport` for payment help. Admins can issue refunds with `/refund`. The bot ignores the legacy `DONATE_URL` setting and `--donate-url` flag.
 - `/byok` stores an encrypted per-chat LLM key (`XChaCha20-Poly1305`) in private DMs only with SSRF protection (disabled by default).
 - `/changelog`, `/changelog_post`, and `/changelog_status` show recent release notes and toggle release announcements.
 

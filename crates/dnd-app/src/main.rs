@@ -102,9 +102,9 @@ struct Cli {
     #[arg(long, env = "LLM_REASONING_EFFORT_BUILDER")]
     llm_reasoning_effort_builder: Option<String>,
 
-    /// Optional donation/support URL shown when API balance runs out and in `/start` / `/rules`
-    #[arg(long, env = "DONATE_URL")]
-    donate_url: Option<String>,
+    /// Deprecated and ignored.
+    #[arg(long = "donate-url", env = "DONATE_URL", hide = true)]
+    _donate_url: Option<String>,
 
     /// Optional Telegram chat ID for admin alerts (e.g. when LLM API balance/quota is exhausted)
     #[arg(long, env = "ADMIN_ALERT_CHAT_ID")]
@@ -202,7 +202,7 @@ struct Cli {
     #[arg(long, env = "PII_PSEUDONYM_KEY", hide_env_values = true)]
     pii_pseudonym_key: Option<SecretString>,
 
-    /// Enable Telegram Stars (`XTR`) payments in `/donate` (disabled by default)
+    /// Enable Telegram Stars (`XTR`) support and adventure purchases (disabled by default)
     #[arg(long, env = "STARS_PAYMENTS_ENABLED", default_value_t = false)]
     stars_payments_enabled: bool,
 
@@ -1889,7 +1889,6 @@ async fn run_app(cli: Cli, version: String) -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
     let mut ctx = BotContext::new(coordinator, metrics.clone())
-        .with_donate_url(cli.donate_url)
         .with_admin_alert_target(cli.admin_alert_chat_id, cli.admin_alert_thread_id)
         .with_monetization(monetization)
         .with_short_delivery_enabled(cli.short_delivery_enabled)

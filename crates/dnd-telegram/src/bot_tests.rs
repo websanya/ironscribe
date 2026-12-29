@@ -595,30 +595,30 @@ fn parse_join_archetype_recognizes_ru_and_en() {
 }
 
 #[test]
-fn sanitize_donate_url_allows_only_http_and_https() {
-    assert_eq!(
-        sanitize_donate_url(Some(" https://boosty.to/ironscribe ".into())),
-        Some("https://boosty.to/ironscribe".into())
-    );
-    assert_eq!(
-        sanitize_donate_url(Some("javascript:alert(1)".into())),
-        None
-    );
-    assert_eq!(sanitize_donate_url(Some("   ".into())), None);
-    assert_eq!(sanitize_donate_url(None), None);
+fn payment_help_and_refunds_remain_available_when_stars_are_disabled() {
+    let commands = registered_commands(false);
+    for name in ["/paysupport", "/refund", "/terms"] {
+        assert!(commands.iter().any(|c| c.command == name), "{name}");
+    }
+    for name in ["/buy", "/donate"] {
+        assert!(!commands.iter().any(|c| c.command == name), "{name}");
+        assert!(
+            registered_commands(true).iter().any(|c| c.command == name),
+            "{name}"
+        );
+    }
+    assert!(!crate::v012::TERMS_TEXT.contains("/donate"));
 }
 
 #[test]
-fn format_billing_exhausted_html_includes_escaped_donate_link() {
-    let with_link = format_billing_exhausted_html(Some("https://example.com/pay?a=1&b=2"), true);
-    assert!(with_link.contains("закончились средства"));
-    assert!(with_link.contains("https://example.com/pay?a=1&amp;b=2"));
-
-    let without_link_alert = format_billing_exhausted_html(None, true);
-    assert!(without_link_alert.contains("администратор уже уведомлен"));
-
-    let without_link_no_alert = format_billing_exhausted_html(None, false);
-    assert!(!without_link_no_alert.contains("администратор уже уведомлен"));
+fn format_billing_exhausted_html_omits_donate_link() {
+    for alert in [true, false] {
+        let text = format_billing_exhausted_html(alert);
+        assert!(text.contains("закончились средства"));
+        assert!(!text.contains("https://"));
+        assert!(!text.to_lowercase().contains("поддерж"));
+        assert_eq!(text.contains("администратор уже уведомлен"), alert);
+    }
 }
 
 #[test]
