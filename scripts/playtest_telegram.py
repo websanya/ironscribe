@@ -160,7 +160,8 @@ class Handler(BaseHTTPRequestHandler):
                     destination.write_bytes(content)
                     data["asset"] = asset
             else:
-                value = part.get_content()
+                charset = part.get_content_charset() or "utf-8"
+                value = part.get_payload(decode=True).decode(charset)
                 if name in {"media", "reply_markup", "reply_parameters", "ephemeral_message_parameters"}:
                     value = json.loads(value)
                 data[name] = value
@@ -218,8 +219,6 @@ def render_telegram(events, players):
                  message.get("text") or message.get("caption") or data.get("text", ""))
         if method == "answerCallbackQuery":
             value = data.get("text", "")
-        if method == "setMessageReaction":
-            value = " ".join(reaction.get("emoji", "") for reaction in data.get("reaction", []))
         note = telegram_text(value, message.get("parse_mode") or data.get("parse_mode"))
         asset = data.get("asset", "")
         photo = f'<img alt="Иллюстрация" src="{escape(asset)}">' if re.fullmatch(
@@ -235,12 +234,19 @@ def render_telegram(events, players):
     def render_view(user):
         groups = [("До первого действия", [])]
         for event in events:
-            if event.get("audience") not in (None, user):
+            method = event["method"]
+            if method == "setMessageReaction":
                 continue
-            if event["method"] in {"player", "click"}:
-                action = event["data"].get("text") or event["message"].get("text", "")
+            audience = event.get("audience")
+            visible = audience in (None, user)
+            if method in {"player", "click"}:
+                if visible:
+                    action = event["data"].get("text") or event["message"].get("text", "")
+                else:
+                    action = f"Нажатие игрока {audience}"
                 groups.append((action, []))
-            groups[-1][1].append(render_event(event))
+            if visible:
+                groups[-1][1].append(render_event(event))
         return "".join(
             f'<details class="telegram-step" open><summary>{escape(label)}</summary>'
             + "".join(cards) + "</details>" for label, cards in groups if cards

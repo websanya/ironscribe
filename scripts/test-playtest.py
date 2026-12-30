@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from playtest_fixture import fixture_settings
+from playtest_telegram import render_telegram
 
 PLAYTEST = Path(__file__).with_name("playtest.py")
 
@@ -50,10 +51,18 @@ class PlaytestCli(unittest.TestCase):
                 self.assertTrue(any("Подтвердить действие" in event["data"].get("text", "")
                                     for event in telegram if event["method"] == "click"))
                 self.assertTrue(any(event["method"] == "setMessageReaction" for event in telegram))
+                self.assertNotIn("setMessageReaction", html)
                 covers = [event["data"]["asset"] for event in telegram
                           if event["method"] == "editMessageMedia" and "asset" in event["data"]]
                 self.assertTrue(covers)
                 self.assertTrue(all((folder / cover).is_file() and cover in html for cover in covers))
+                self.assertNotIn("�", html)
+                if mode == "oneshot":
+                    cover_edit = next(event for event in telegram if event["method"] == "editMessageMedia")
+                    edited = cover_edit["message"]
+                    self.assertIn("Пропали ученики гильдии.", edited["caption"])
+                    keyboard = edited["reply_markup"]["inline_keyboard"]
+                    self.assertIn("Воин", [button["text"] for row in keyboard for button in row])
                 self.assertTrue(any(event.get("audience") and "ephemeral_message_parameters" in event["data"]
                                     for event in telegram))
                 self.assertTrue(any(event.get("message", {}).get("reply_to_message") for event in telegram))
@@ -83,6 +92,30 @@ class PlaytestCli(unittest.TestCase):
             self.assertTrue((partial / "index.html").is_file())
             other = json.loads((partial / "evening/run.json").read_text(encoding="utf-8"))
             self.assertIsNone(other["error"])
+
+    def test_public_responses_are_grouped_by_click_without_showing_private_actions(self):
+        events = [
+            {"method": "player", "data": {}, "message": {"text": "Осмотреть выход"}},
+            {"method": "click", "audience": 1, "data": {"text": "Выбрать мост"}},
+            {"method": "answerCallbackQuery", "audience": 1, "data": {"text": "Голос учтён"}},
+            {"method": "sendMessage", "data": {"text": "Маршрут выбран"}},
+            {"method": "click", "audience": 2, "data": {"text": "Подробности"}},
+            {"method": "answerCallbackQuery", "audience": 2, "data": {"text": "Личный ответ"}},
+        ]
+        html = render_telegram(events, 2)
+        public, players = html.split("<summary>Игрок 1</summary>", 1)
+        first_player, second_player = players.split("<summary>Игрок 2</summary>", 1)
+        before_click, after_click = public.split("<summary>Нажатие игрока 1</summary>", 1)
+        self.assertIn("Осмотреть выход", before_click)
+        self.assertNotIn("Маршрут выбран", before_click)
+        self.assertIn("Маршрут выбран", after_click)
+        self.assertNotIn("Выбрать мост", public)
+        self.assertNotIn("Голос учтён", public)
+        self.assertNotIn("Нажатие игрока 2", public)
+        self.assertIn("<summary>Выбрать мост</summary>", first_player)
+        self.assertIn("Голос учтён", first_player)
+        self.assertNotIn("Выбрать мост", second_player)
+        self.assertIn("<summary>Подробности</summary>", second_player)
 
     def test_solo_fixture_preserves_transient_messages(self):
         main = runpy.run_path(str(PLAYTEST))["main"]
