@@ -203,24 +203,11 @@ def telegram_text(value, parse_mode):
 
 
 def render_telegram(events, players):
-    def render_event(event):
-        method, data = event["method"], event["data"]
-        message = event.get("message", {})
-        mid = message.get("message_id") or data.get("message_id") or data.get("ephemeral_message_id")
-        ref = message.get("reply_to_message", {}).get("message_id")
-        heading = method + (f" · №{mid}" if mid else "") + (f" ↪ №{ref}" if ref else "")
-        if event.get("error"):
-            heading += f" · {event['error']}"
-        if event.get("audience"):
-            heading += f" · игрок {event['audience']}"
-        if message.get("from") and method == "player":
-            heading += f" · {message['from']['first_name']}"
-        value = (data.get("text", "") if method == "click" else
-                 message.get("text") or message.get("caption") or data.get("text", ""))
-        if method == "answerCallbackQuery":
-            value = data.get("text", "")
-        note = telegram_text(value, message.get("parse_mode") or data.get("parse_mode"))
-        asset = data.get("asset", "")
+    def render_message(message, asset, prefix, messages):
+        sender = message.get("from", {})
+        name = sender.get("first_name", BOT["first_name"])
+        value = message.get("text") or message.get("caption") or ""
+        note = telegram_text(value, message.get("parse_mode"))
         photo = f'<img alt="Иллюстрация" src="{escape(asset)}">' if re.fullmatch(
             r"assets/telegram-\d+\.(jpg|png|webp)", asset) else ""
         keys = (message.get("reply_markup") or {}).get("inline_keyboard", [])
@@ -228,29 +215,56 @@ def render_telegram(events, players):
             f'<kbd data-style="{escape(button.get("style", ""))}"'
             f'{" aria-disabled=true" if button.get("is_disabled") else ""}>'
             f'{escape(button["text"])}</kbd>' for button in row) + "</div>" for row in keys)
-        style = "telegram-message" if method in {"player", "sendMessage", "sendPhoto"} else "telegram-event"
-        return f'<article class="{style}"><small>{escape(heading)}</small>{photo}<p>{note}</p>{buttons}</article>'
+        reply_id = message.get("reply_to_message", {}).get("message_id")
+        reply = f' · <a href="#{prefix}-{reply_id}">Ответ на №{reply_id}</a>' if reply_id in messages else ""
+        style = " telegram-player" if sender and not sender.get("is_bot") else ""
+        return (f'<article class="telegram-message{style}" id="{prefix}-{message["message_id"]}">'
+                f'<small>{escape(name)}{reply}</small>{photo}<p>{note}</p>{buttons}</article>')
 
     def render_view(user):
-        groups = [("До первого действия", [])]
+        messages = {}
+        groups = [("До первого действия", {})]
         for event in events:
-            method = event["method"]
-            if method == "setMessageReaction":
+            if event.get("error"):
                 continue
+            method, data = event["method"], event["data"]
+            message = event.get("message", {})
             audience = event.get("audience")
             visible = audience in (None, user)
-            if method in {"player", "click"}:
-                if visible:
-                    action = event["data"].get("text") or event["message"].get("text", "")
-                else:
-                    action = f"Нажатие игрока {audience}"
-                groups.append((action, []))
-            if visible:
-                groups[-1][1].append(render_event(event))
-        return "".join(
-            f'<details class="telegram-step" open><summary>{escape(label)}</summary>'
-            + "".join(cards) + "</details>" for label, cards in groups if cards
-        )
+            if method == "player":
+                groups.append((message.get("text", ""), {}))
+            elif method == "click":
+                action = data["text"] if visible else f"Нажатие игрока {audience}"
+                groups.append((action, {}))
+            if not visible:
+                continue
+            changes = groups[-1][1]
+            mid = message.get("message_id")
+            if method in {"player", "sendMessage", "sendPhoto", "sendEphemeralMessage"} and mid:
+                messages[mid] = (message, data.get("asset", ""))
+                changes[mid] = "Сообщение"
+            elif method.startswith("edit") and mid in messages:
+                messages[mid] = (message, data.get("asset", messages[mid][1]))
+                changes.setdefault(mid, "Обновление сообщения")
+            elif method.startswith("delete"):
+                ids = data.get("message_ids", [data.get("message_id") or data.get("ephemeral_message_id")])
+                for deleted in ids:
+                    if deleted in messages:
+                        del messages[deleted]
+                        changes[deleted] = "Сообщение удалено"
+
+        prefix = f"telegram-{user or 'public'}"
+        chat_html = "".join(render_message(message, asset, prefix, messages)
+                            for message, asset in messages.values())
+        actions = []
+        for label, changes in groups:
+            if not changes:
+                continue
+            links = "".join(f'<li><a href="#{prefix}-{mid}">{caption} №{mid}</a></li>'
+                            if mid in messages else f"<li>{caption} №{mid}</li>"
+                            for mid, caption in changes.items())
+            actions.append(f'<li>{escape(label)}<ul>{links}</ul></li>')
+        return chat_html + '<details><summary>По действиям</summary><ol>' + "".join(actions) + "</ol></details>"
 
     views = [(None, "Общий чат"), *((i, f"Игрок {i}") for i in range(1, players + 1))]
     return "".join(

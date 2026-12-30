@@ -42,9 +42,9 @@ kbd { display:inline-block; padding:.1rem .5rem; border:1px solid #dcd5c7; borde
 kbd[data-style=primary] { background:#e4effa }
 kbd[data-style=success] { background:#daeee2 }
 kbd[data-style=danger] { background:#f7dede }
-.telegram-step { background:#f3f6f7; border-radius:.5rem; padding:.5rem; margin:.5rem 0 }
+kbd[aria-disabled=true] { opacity:.55 }
 .telegram-message { background:#fff; border-radius:.5rem; padding:.5rem .75rem; margin:.35rem 0 }
-.telegram-event { color:#454e56; font-size:.9em }
+.telegram-player { background:#e8f3e7; margin-left:clamp(1rem, 12%, 8rem) }
 article { border-top:1px solid #e8dfd1; padding:.7rem 0 }
 p { white-space:pre-wrap; overflow-wrap:anywhere; margin:.35rem 0 0 }
 img { max-width:100%; height:auto; border-radius:.5rem }

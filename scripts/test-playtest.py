@@ -95,27 +95,54 @@ class PlaytestCli(unittest.TestCase):
 
     def test_public_responses_are_grouped_by_click_without_showing_private_actions(self):
         events = [
-            {"method": "player", "data": {}, "message": {"text": "Осмотреть выход"}},
+            {"method": "player", "data": {}, "message": {"message_id": 1, "text": "Осмотреть выход"}},
             {"method": "click", "audience": 1, "data": {"text": "Выбрать мост"}},
             {"method": "answerCallbackQuery", "audience": 1, "data": {"text": "Голос учтён"}},
-            {"method": "sendMessage", "data": {"text": "Маршрут выбран"}},
+            {"method": "sendMessage", "data": {}, "message": {"message_id": 2, "text": "Маршрут выбран"}},
             {"method": "click", "audience": 2, "data": {"text": "Подробности"}},
             {"method": "answerCallbackQuery", "audience": 2, "data": {"text": "Личный ответ"}},
         ]
         html = render_telegram(events, 2)
         public, players = html.split("<summary>Игрок 1</summary>", 1)
         first_player, second_player = players.split("<summary>Игрок 2</summary>", 1)
-        before_click, after_click = public.split("<summary>Нажатие игрока 1</summary>", 1)
-        self.assertIn("Осмотреть выход", before_click)
-        self.assertNotIn("Маршрут выбран", before_click)
-        self.assertIn("Маршрут выбран", after_click)
+        chat, actions = public.split("<summary>По действиям</summary>", 1)
+        self.assertIn("Осмотреть выход", chat)
+        self.assertEqual(chat.count("Маршрут выбран"), 1)
+        self.assertIn('Нажатие игрока 1<ul><li><a href="#telegram-public-2">', actions)
         self.assertNotIn("Выбрать мост", public)
         self.assertNotIn("Голос учтён", public)
         self.assertNotIn("Нажатие игрока 2", public)
-        self.assertIn("<summary>Выбрать мост</summary>", first_player)
-        self.assertIn("Голос учтён", first_player)
+        self.assertIn("Выбрать мост<ul>", first_player)
+        self.assertNotIn("Голос учтён", first_player)
         self.assertNotIn("Выбрать мост", second_player)
-        self.assertIn("<summary>Подробности</summary>", second_player)
+        self.assertNotIn("Личный ответ", second_player)
+
+    def test_chat_keeps_one_card_per_message_with_latest_content(self):
+        first = {"message_id": 1, "text": "Старая подпись"}
+        second = {"message_id": 2, "text": "Следующее сообщение"}
+        temporary = {"message_id": 3, "text": "Подождите"}
+        media = {"message_id": 1, "caption": "Подпись с обложкой"}
+        keyboard = {"inline_keyboard": [[{"text": "Продолжить"}]]}
+        events = [
+            {"method": "sendMessage", "data": {}, "message": first},
+            {"method": "sendMessage", "data": {}, "message": second},
+            {"method": "sendMessage", "data": {}, "message": temporary},
+            {"method": "editMessageMedia", "data": {"asset": "assets/telegram-4.png"}, "message": media},
+            {"method": "editMessageReplyMarkup", "data": {}, "message": {**media, "reply_markup": keyboard}},
+            {"method": "answerCallbackQuery", "data": {"text": "Готово"}, "message": media},
+            {"method": "deleteMessage", "data": {"message_id": 3}},
+        ]
+        html = render_telegram(events, 1)
+        chat, actions = html.split("<summary>По действиям</summary>", 1)
+        self.assertEqual(chat.count('<article class="telegram-message'), 2)
+        self.assertEqual(chat.count("Подпись с обложкой"), 1)
+        self.assertLess(chat.index("Подпись с обложкой"), chat.index("Следующее сообщение"))
+        self.assertIn('src="assets/telegram-4.png"', chat)
+        self.assertEqual(chat.count("Продолжить"), 1)
+        self.assertNotIn("Старая подпись", html)
+        self.assertNotIn("Подождите", html)
+        self.assertNotIn("Готово", html)
+        self.assertIn("Сообщение удалено №3", actions)
 
     def test_solo_fixture_preserves_transient_messages(self):
         main = runpy.run_path(str(PLAYTEST))["main"]
@@ -133,8 +160,8 @@ class PlaytestCli(unittest.TestCase):
                                 for e in data["telegram"]))
             namespace["render_run"](folder, data)
             html = (folder / "report.html").read_text(encoding="utf-8")
-            self.assertIn("Мастер подводит итог", html)
-            self.assertIn(f"deleteMessage · №{sent}", html)
+            self.assertNotIn("Мастер подводит итог", html)
+            self.assertIn(f"Сообщение удалено №{sent}", html)
 
 
 
