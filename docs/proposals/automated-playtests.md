@@ -36,10 +36,21 @@
 
 ```powershell
 python scripts/playtest.py
+python scripts/playtest.py --fixture --window 15m
 python scripts/playtest.py --campaign oneshot,evening,saga --players 3
 python scripts/playtest.py --campaign evening --scenario generated --theme "Осада маяка" --tone grim
 python scripts/playtest.py --render .dev-data/playtests/ПАПКА_ПРОГОНА
 ```
+
+В `report.html` блок **Telegram** показывает последовательность запросов доставки
+в локальный Bot API: сообщения, кнопки, реакции, тосты и изменения карточек.
+В общем чате видны публичные сообщения, а вид игрока добавляет личные ответы.
+`--players 1` запускает личку. JSON сохраняет запись для повторного рендера.
+Диагностика движка доступна ниже. Для сверки шрифтов и поведения клиента нужен
+отдельный тестовый чат. Обычный прогон отчёта использует локальную запись и
+не отправляет сообщения в Telegram. Для стартового сценария `--fixture` даёт
+фиксированные ответы локального провайдера без ключей и внешней LLM.
+
 
 Для live-прогона задать тестовые `LLM_BASE_URL`, `LLM_API_KEY` и `LLM_MODEL_DM`
 в игнорируемой `.env.dev`. После прогона открыть напечатанный путь к

@@ -196,6 +196,10 @@ impl TaskDrain {
 
     async fn close_and_wait(&self, max_wait: Duration) {
         self.cancel.cancel();
+        self.wait_for_current_tasks(max_wait).await;
+    }
+
+    pub(crate) async fn wait_for_current_tasks(&self, max_wait: Duration) {
         if let Ok(mut g) = self.tx.lock() {
             g.take();
         }
@@ -347,7 +351,7 @@ impl BotContext {
         self
     }
 
-    fn set_bot_id(&self, id: teloxide::types::UserId) {
+    pub(crate) fn set_bot_id(&self, id: teloxide::types::UserId) {
         let _ = self.bot_id.set(id);
     }
 

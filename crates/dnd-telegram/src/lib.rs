@@ -5,6 +5,8 @@ pub mod bot;
 pub mod cleanup;
 pub(crate) mod delivery;
 mod illustrations;
+#[doc(hidden)]
+pub mod playtest;
 pub mod private_delivery;
 pub mod releases;
 pub(crate) mod render;
@@ -182,12 +184,27 @@ pub fn build_styled_bot(
     http_client: reqwest::Client,
     metrics: Arc<Metrics>,
 ) -> TgBot {
+    build_styled_bot_at(bot_token, http_client, metrics, None, Limits::default())
+}
+
+fn build_styled_bot_at(
+    bot_token: String,
+    http_client: reqwest::Client,
+    metrics: Arc<Metrics>,
+    endpoint: Option<reqwest::Url>,
+    limits: Limits,
+) -> TgBot {
     let raw = TgRaw::new(
         http_client.clone(),
-        "https://api.telegram.org",
+        endpoint
+            .as_ref()
+            .map_or("https://api.telegram.org", reqwest::Url::as_str),
         bot_token.clone(),
         Arc::new(MetricsRawObserver { metrics }),
     );
-    let inner = Bot::with_client(bot_token, http_client);
-    StyledBot::new(inner, raw, Arc::new(IronscribeButtonPolicy)).throttle(Limits::default())
+    let mut inner = Bot::with_client(bot_token, http_client);
+    if let Some(endpoint) = endpoint {
+        inner = inner.set_api_url(endpoint);
+    }
+    StyledBot::new(inner, raw, Arc::new(IronscribeButtonPolicy)).throttle(limits)
 }
